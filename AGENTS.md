@@ -20,6 +20,7 @@ Pods served from this repo:
 | `SendbirdMarkdownUI` | Swift + bundled `cmark-gfm` C sources | MIT (fork) | SwiftUI Markdown rendering |
 | `SendbirdNetworkImage` | Swift sources | MIT (fork) | SwiftUI async image loading |
 | `SendbirdSplash` | Swift sources | MIT (fork) | Swift syntax highlighting (module name `Splash`) |
+| `SendbirdUIMessageTemplate` | Vendored XCFramework (zip on a release of this repo) | Commercial | Message template rendering for UIKit, SwiftUI and AI Agent v1. Built in `sendbird/message-template-ios` |
 
 ## Repository layout
 
@@ -139,12 +140,27 @@ These coupling rules are enforced by `s.dependency` lines, not by tooling — re
 
 ## SwiftPM package
 
-`Package.swift` exposes only `SendbirdMarkdownUI` and `SendbirdNetworkImage`. Notes that matter when editing it:
+`Package.swift` exposes `SendbirdMarkdownUI` and `SendbirdNetworkImage`, plus `MessageTemplateRenderer` once its first release is merged (see "MessageTemplate releases"). Notes that matter when editing it:
 
 - `swift-tools-version:5.7`.
 - Depends on the upstream `swift-cmark` Swift package (not the bundled `ThirdParty/cmark-gfm` C sources used by the CocoaPods build). The two builds resolve cmark differently — keep both in mind when changing MarkdownUI parser code.
 - The `SendbirdMarkdownUI` SwiftPM target excludes `Documentation.docc` to avoid pulling DocC sources into the package build.
 - `SendbirdAIAgentMessenger`, `SendbirdAIAgentCore`, and `SendbirdSplash` are intentionally **not** SwiftPM products. Do not add them without owner sign-off — Core is an XCFramework, Messenger depends on the trunk-only `SendbirdChatSDK`/`SendbirdUIMessageTemplate`, and Splash has not been validated for SwiftPM distribution.
+
+## MessageTemplate releases
+
+`sendbird/message-template-ios` (internal) builds two modules from one source tree and releases both through this repo. Its `release.yml` workflow does the work; nobody edits these entries by hand.
+
+| Module | Release tag here | Assets | SwiftPM product | CocoaPods |
+|---|---|---|---|---|
+| `SendbirdUIMessageTemplate` (links SendbirdChatSDK, same module and ABI UIKit has shipped) | `SendbirdUIMessageTemplate-v<version>` | `SendbirdUIMessageTemplate.xcframework.zip`, `SendbirdUIMessageTemplate.zip` | **not here**: stays in `sendbird-uikit-ios-spm` | `Specs/SendbirdUIMessageTemplate/<version>/` via `private-spec-publisher.yml` |
+| `MessageTemplateRenderer` (no Sendbird SDK dependency, AI Agent v2) | `MessageTemplateRenderer-v<version>` | `MessageTemplateRenderer.xcframework.zip` | `MessageTemplateRenderer`, binary target added or updated by a PR the workflow opens | none |
+
+- **Do not add a `SendbirdUIMessageTemplate` SwiftPM product here.** Released SwiftUI and SendbirdAIAgentCore packages ask for that product from `sendbird-uikit-ios-spm` with open ranges (SwiftUI 1.2.4 and SendbirdAIAgentCore 1.24.4 use `from: "3.36.5"`). SwiftPM does not fall back to an older version when a product disappears, so removing it there breaks those customers on their next package update. Declaring it here as well fails package resolution for anyone who also has `sendbird-uikit-ios-spm` in the graph (product and target names must be unique). The UIKit release points `sendbird-uikit-ios-spm`'s binary target at the zip on the `SendbirdUIMessageTemplate-v<version>` release instead.
+- `SendbirdUIMessageTemplate` versions stay below 4.0.0: `SendbirdAIAgentCore` podspecs accept `< 4.0`.
+- The `<Module>-v<version>` releases only host zips. Published zips are immutable because SwiftPM checksums and podspec sha1 values point at them; fix a bad build with a new version.
+- After the renderer PR is merged, message-template-ios `tag-distribution.yml` cuts the next SwiftPM package version (`X.Y.Z`) with an empty release. ai-agent-ios release CI also cuts `X.Y.Z` tags (`DISTRIBUTION_PACKAGE_VERSION`) and reuses the zips of an existing tag. It stops at its download step if pointed at a tag cut by message-template-ios, because that release has no zips. Pick an unused version in either repo.
+- `update_binary_target` in ai-agent-ios `scripts/update_versions_public_repo.sh` matches each zip by file name, so it leaves the `MessageTemplateRenderer` entry alone.
 
 ## MarkdownUI build settings
 
