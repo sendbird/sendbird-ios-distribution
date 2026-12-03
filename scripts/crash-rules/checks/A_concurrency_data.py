@@ -37,6 +37,11 @@ class Blocks:
         self.lock_depth = []  # 가장 안쪽 lock()을 부른 곳의 블록 깊이. 잠금 밖이면 None
         stack, lock_depths = [], []
         prev = ""
+        # `attributes: .concurrent`로 만든 큐 이름. 이 큐의 일반 async, sync 블록은 동시에 돌 수 있어 보호가 아니다
+        # (ai-agent-ios #1078 Codex 리뷰).
+        self.concurrent = set(re.findall(
+            r"\b(?:let|var)\s+(\w+)\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\((?:[^()]|\([^()]*\))*?\battributes:\s*"
+            r"(?:\[[^\]]*)?\.concurrent\b", "\n".join(code)))
         for i, line in enumerate(code):
             self.start.append(list(stack))
             ev = []
@@ -57,7 +62,7 @@ class Blocks:
                             if re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bsubscript\b", code[k]):
                                 head = code[k].split("{")[0]
                                 break
-                    kind = self._kind(head, stack, prev if head is not prev else "")
+                    kind = self._kind(head, stack, prev if head is not prev else "", self.concurrent)
                     stack.append(kind)
                     ev.append((c, "push", kind))
                 elif ch == "}":
@@ -74,12 +79,14 @@ class Blocks:
                 prev = line
 
     @staticmethod
-    def _kind(head, stack, prev=""):
+    def _kind(head, stack, prev="", concurrent=()):
         t = TASK_OPEN.search(head)
         if t:
             return "task_detached" if t.group(3) == "detached" else "task"
         if SYNC_OPEN.search(head) and not re.search(r"\.global\s*\([^{]*$", head):
-            return "sync"
+            q = re.search(r"\b(\w+)\s*\??\.(?:a?sync|addOperation)\b[^{]*$", head)
+            if not (q and q.group(1) in concurrent and not re.search(r"flags:\s*\.barrier", head)):
+                return "sync"
         if TYPE_OPEN.search(head) and not re.search(r"\bin\s*$", head):
             if re.search(r"@MainActor", head) or re.match(r"\s*@MainActor\s*$", prev):
                 return "type_main"
@@ -729,7 +736,8 @@ def _check_safe_storage(path, text, lines, code):
     guarded = {}
     for i, l in enumerate(code):
         m = re.search(r"\b(class|struct|actor)\s+(\w+)", l)
-        if not m or "{" not in l and (i + 1 >= len(code) or "{" not in code[i + 1]):
+        # `{`를 다음 줄에 두거나 채택 목록을 여러 줄로 넘겨도 본문을 찾는다 (sendbird-ios-distribution #151 Damon 리뷰).
+        if not m or "{" not in code[_brace_line(code, i)]:
             continue
         end = body_end(code, b, i)
         body = range(i + 1, end)

@@ -261,7 +261,10 @@ def _cached_strip(path_abs, text, lines):
         return strip_comments(lines)
 
 
-STRIP_VERSION = "3"
+# 주석과 문자열을 지운 결과의 캐시 키에 넣는 버전. 손으로 올리면 잊기 쉬워서 이 파일(lexer가 있는 곳) 내용으로 만든다.
+# lexer를 고친 scan.py로 바뀌면 예전 캐시를 읽지 않는다 (chat-ios #1891 등 Damon 리뷰).
+with open(os.path.abspath(__file__), "rb") as _fh:
+    STRIP_VERSION = "src-" + hashlib.sha1(_fh.read()).hexdigest()[:16]
 
 
 def rule_covers(r, path):

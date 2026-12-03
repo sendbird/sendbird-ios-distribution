@@ -212,8 +212,10 @@ def _is_closure_brace(code, j, k):
     return not _CONTROL_BRACE.search(head)
 
 
-def _exits_scope(code, j, k, scope):
-    """(j, k)의 return이나 throw가 scope 블록을 빠져나가는지. 사이에 클로저가 있으면 클로저만 끝낸다."""
+def _exits_scope(code, j, k, scope, kw="return", labeled=False):
+    """(j, k)의 return, throw, break, continue가 scope 블록을 빠져나가는지. 사이에 클로저가 있으면 클로저만 끝낸다.
+    이름표 없는 break와 continue는 사이에 있는 안쪽 반복문까지만 끝내고, break는 사이의 switch까지만 끝낸다
+    (desk-ios #107 Damon 리뷰)."""
     at = (j, k)
     while True:
         o = _open_before(code, at[0], at[1], scope[0])
@@ -221,14 +223,22 @@ def _exits_scope(code, j, k, scope):
             return True
         if _is_closure_brace(code, *o):
             return False
+        if kw in ("break", "continue") and not labeled:
+            head = code[o[0]][:o[1]]
+            if not head.strip() and o[0] > 0:
+                head = code[o[0] - 1]
+            if re.search(r"(?:^|[\s}])(?:for|while|repeat)\b[^{}]*$", head):
+                return False
+            if kw == "break" and re.search(r"(?:^|[\s}])switch\b[^{}]*$", head):
+                return False
         at = o
 
 
 def _defer_runs(code, b, e):
     """b~e 줄의 `defer { }` 본문과 그 본문이 실제로 도는 자리의 목록 [((여는 줄, 열), (닫는 줄, 열), (도는 줄, 열))].
     defer 본문은 defer를 둔 블록이 끝날 때 돈다. 그 블록의 `}`가 도는 자리다 (ai-agent-ios #1077 Codex 리뷰).
-    그 전에 return이나 throw로 블록을 빠져나가면 그 자리에서 돈다. 클로저 안의 return은 블록을 끝내지 않는다
-    (ai-agent-ios #1077 Damon 리뷰)."""
+    그 전에 return, throw, break, continue로 블록을 빠져나가면 그 자리에서 돈다. 클로저 안의 return은 블록을 끝내지
+    않는다 (ai-agent-ios #1077, desk-ios #107 Damon 리뷰)."""
     out = []
     for j in range(b, e + 1):
         for m in re.finditer(r"\bdefer\s*\{", code[j]):
@@ -240,8 +250,10 @@ def _defer_runs(code, b, e):
                 continue
             run = end
             for jj in range(body[0], end[0] + 1):
-                for x in re.finditer(r"\b(?:return|throw)\b", code[jj]):
-                    if (jj, x.start()) > body and (jj, x.start()) < run and _exits_scope(code, jj, x.start(), scope):
+                for x in re.finditer(r"\b(return|throw|break|continue)\b([ \t]+\w+)?", code[jj]):
+                    labeled = x.group(1) in ("break", "continue") and bool(x.group(2))
+                    if (jj, x.start()) > body and (jj, x.start()) < run and _exits_scope(
+                            code, jj, x.start(), scope, x.group(1), labeled):
                         run = (jj, x.start())
                         break
                 if run != end:
@@ -250,14 +262,25 @@ def _defer_runs(code, b, e):
     return out
 
 
+def _reaches(code, en, at, b, e):
+    """en 자리의 enter가 at까지 이어지는지. en을 감싼 가장 안쪽 블록이 at보다 먼저 닫히면 조건이나 반복 안의 enter라
+    at에서는 지나지 않았을 수 있다."""
+    o = _open_before(code, en[0], en[1], b)
+    if o is None:
+        return True
+    c = _close_of(code, o[0], o[1], e)
+    return c is None or c >= at
+
+
 # DispatchGroup 에서 enter 보다 먼저 나오는 leave (조기 종료 분기에서 enter 없이 leave)
 def _check_leave_before_enter(path, text, lines, code):
     for name, s, b, e in _functions(code):
         body = range(b, e + 1)
-        first_enter = {}
+        first_enter, enters = {}, {}
         for j in body:
             for m in re.finditer(r"([\w.]*\w)\.enter\(\)", code[j]):
                 first_enter.setdefault(_qname(m.group(1)), (j, m.start()))
+                enters.setdefault(_qname(m.group(1)), []).append((j, m.start()))
         stored = _stored_closures(code, b, e)
         defers = _defer_runs(code, b, e)
         for j in body:
@@ -270,7 +293,10 @@ def _check_leave_before_enter(path, text, lines, code):
                     # defer 안의 leave는 defer를 둔 블록이 끝날 때 돈다. defer 안에 defer가 있으면 바깥 defer가 도는 자리가 가장 늦다.
                     runs = [r for o, c, r in defers if o < (j, m.start()) < c]
                     at = max(runs) if runs else (j, m.start())
-                    if (at < first_enter[g]) if runs else (j < first_enter[g][0]):
+                    # defer의 leave는 조건 없이 돈다. 그 자리 앞의 enter가 at보다 먼저 닫히는 if나 반복문 블록 안에만 있으면
+                    # 조건이 거짓일 때 enter 없이 leave한다 (ai-agent-ios #1077, #1078, desk-ios #107 Damon 리뷰).
+                    if (not any(en < at and _reaches(code, en, at, b, e) for en in enters[g])) if runs \
+                            else (j < first_enter[g][0]):
                         yield j + 1, f"{g}.leave()가 {g}.enter()보다 먼저 나옴. enter 없이 leave하면 dispatch_group_leave 불균형으로 종료"
                     continue
                 # 만들어 두고 나중에 실행하는 클로저 안: 선언 위치가 아니라 처음 부르거나 넘기는 자리가 실행 순서다

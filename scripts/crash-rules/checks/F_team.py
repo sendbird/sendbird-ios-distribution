@@ -90,21 +90,35 @@ def _constraint_in_layout(path, text, lines, code):
 # NUM-02: 64비트 정수의 최댓값을 Double로 바꾼 상한. `.nextDown`으로 한 칸 내린 것은 뺀다.
 # Double(Int.max), Double(Int64.max)는 2^63이라 UInt, UInt64 범위 안이다. Double(UInt.max), Double(UInt64.max)는 2^64라
 # 어느 정수 범위도 넘는다 (ai-agent-ios #1078 Codex 리뷰).
-_NOT_NEXT_DOWN = r"[ \t]*\)(?![ \t]*\.nextDown\b)"
+# 상한을 2 이상의 정수로 나누거나 1보다 작은 수를 곱한 `Double(Int.max) / 2`는 2^62 이하라 뺀다. `- 1`처럼 더하고 빼는 것은
+# 반올림돼 여전히 2^63이라 남긴다 (ai-agent-ios #1077, #1078 Codex 리뷰).
+_NOT_NEXT_DOWN = r"[ \t]*\)(?![ \t]*\.nextDown\b)(?![ \t]*(?:/[ \t]*(?:[2-9]|[1-9][0-9])|\*[ \t]*0?\.[0-9]))"
 _DOUBLE_INT_MAX = r"Double\([ \t]*Int(?:64)?\.max" + _NOT_NEXT_DOWN
 _DOUBLE_UINT_MAX = r"Double\([ \t]*UInt(?:64)?\.max" + _NOT_NEXT_DOWN
 _ANY_INT = r"\bU?Int(?:8|16|32|64)?\("
 _BELOW_2_63 = r"\b(?:Int(?:8|16|32|64)?|UInt(?:8|16|32))\("
 
+# 괄호 안쪽으로만 들어가는 글자들. 괄호가 아닌 글자(줄바꿈 포함), 짝이 맞는 괄호 묶음(두 겹까지), 여는 괄호는 지나가고
+# 닫는 괄호 하나는 지나가지 않는다. 그래서 `Int64(max(0, min(…)))`, `Int(round(min(…)))`, 여러 줄 변환처럼 정수 변환의
+# 괄호가 닫히기 전에 나오는 min만 잡고, `let n = Int64(count)` 뒤 다음 문장의 min은 잡지 않는다.
+# 중괄호와 `;`도 지나가지 않아 클로저나 다른 문장으로 넘어가지 않는다 (chat-ios #1891 등 Damon 리뷰).
+_N0 = r"[^(){};]"
+_B1 = r"\(" + _N0 + r"*\)"
+_B2 = r"\((?:" + _N0 + "|" + _B1 + r")*\)"
+_IN = r"(?:" + _N0 + "|" + _B2 + r"|\()*?"
+
 
 def _num02(target, bound, g):
-    """target 정수로 바로 바꾸거나, 변수에 담았다가 다음 다섯 줄 안에서 바꾸는 min(…, bound).
+    """target 정수 변환의 괄호 안에 min(…, bound)가 있는 것. 또는 min(…, bound)를 변수에 담거나 다시 대입하고,
+    같은 줄(`;` 뒤)이나 다음 다섯 줄 안에서 그 변수를 target 정수 변환의 괄호 안에 쓰는 것.
     사이에 같은 이름을 다시 선언하거나 다른 func가 시작하면 그 변수가 아니다."""
     back = "\\" + g
     other = r"(?![^\n]*\b(?:(?:let|var)[ \t]+" + back + r"\b|func\b))"
-    return (target + r"[ \t]*\(?[ \t]*min\([^;\n]*" + bound
-            + r"|\b(?:let|var)[ \t]+(\w+)(?:[ \t]*:[ \t]*Double)?[ \t]*=[ \t]*min\([^;\n]*" + bound
-            + r"[^\n]*\n(?:" + other + r"[^\n]*\n){0,4}?" + other + r"[^\n]*" + target + r"[ \t]*" + back + r"\b")
+    in_min = r"min\(" + _IN + r"[(,][ \t\n]*" + bound
+    return (target + _IN + in_min
+            + r"|(?<![\w.])(\w+)(?:[ \t]*:[ \t]*\w+)?[ \t]*=[ \t]*" + in_min
+            + r"(?:[^\n]*\n(?:" + other + r"[^\n]*\n){0,4}?" + other + r")?[^\n]*?" + target + _IN
+            + r"(?<![\w.])" + back + r"\b")
 
 
 RULES = [
@@ -114,8 +128,8 @@ RULES = [
     # NUM-02: Double(UInt64.max)나 Double(Int64.max)를 상한으로 써서 다시 정수로 바꿈. 2^64, 2^63으로 반올림돼 범위를 넘음
     # 64비트 정수(Int, UInt, Int64, UInt64)만 본다. Int32 이하의 최댓값은 Double로 정확히 나타나서 넘지 않는다.
     # `.nextDown`으로 한 칸 내린 상한은 2^63, 2^64보다 작아 정수 범위 안이므로 뺀다 (ai-agent-ios #1078 Codex 리뷰).
-    # 자른 값을 정수로 바꿀 때만 건다. `Int64(min(…))`처럼 바로 바꾸는 줄과, `let capped = min(…)`에 담았다가
-    # 다섯 줄 안에서 `UInt64(capped)`로 바꾸는 줄이다. Double로만 쓰는 min은 범위를 넘지 않는다 (ai-agent-ios #1078 Codex 리뷰).
+    # 자른 값을 정수로 바꿀 때만 건다. 정수 변환의 괄호 안에 min이 있는 줄과, min을 변수에 담거나 다시 대입했다가
+    # 같은 줄이나 다섯 줄 안에서 정수로 바꾸는 줄이다. Double로만 쓰는 min은 범위를 넘지 않는다 (ai-agent-ios #1078 Codex 리뷰).
     # 여러 줄에 걸치므로 파일 전체에 건다. SwiftLint도 같은 정규식을 쓴다. 바꾸는 정수가 상한을 담을 수 있으면 걸지 않는다.
     {"id": "NUM-02", "type": "input", "level": "error", "title": "Double(64비트 정수.max)를 상한으로 써서 다시 정수로 바꿈",
      "files": SDK, "skip_files": SKIP, "multiline": True,
