@@ -230,18 +230,37 @@ def _open_braces(code, i, col):
 
 def _brace_head(code, j, k):
     """(j, k)의 '{' 앞에 있는 문장. Swift 문장은 줄바꿈으로 끝나므로, 윗줄이 쉼표나 여는 괄호, 연산자로 끝나거나
-    이 줄이 닫는 괄호나 `->`, `else`, `where`로 시작해 이어질 때만 윗줄을 붙인다."""
+    이 줄이 닫는 괄호나 `->`, `else`, `where`, `as?` 같은 이어지는 말로 시작할 때만 윗줄을 붙인다.
+    `{`만 있는 줄은 윗줄의 선언이나 제어문에 붙은 중괄호라 윗줄을 붙인다.
+    문장 안에서 짝이 맞는 `{ … }`(guard 조건의 `first(where: { … })` 같은 클로저)는 문장의 끝으로 보지 않는다
+    (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078, desk-ios #107 Damon 리뷰)."""
     parts = [code[j][:k]]
     for n in range(j - 1, max(-1, j - 12), -1):
         if re.search(r"[{};]", parts[0]):
             break
         prev = code[n].rstrip()
-        if not (re.search(r"([,(\[:=]|&&|\|\||->|\bin)$", prev)
-                or re.match(r"\s*([)\].]|->|&&|\|\||else\b|where\b|throws\b|async\b|rethrows\b)", parts[0])):
+        if not (not parts[0].strip()
+                or re.search(r"([,(\[:=]|&&|\|\||->|\bin)$", prev)
+                or re.match(r"\s*([)\].]|->|&&|\|\||\?\?|[=!]=|else\b|where\b|throws\b|async\b|rethrows\b"
+                            r"|as[?!]?\s|is\s|[-+*/%<>]=?\s|\?\s|:\s)", parts[0])):
             break
         parts.insert(0, code[n])
     head = "\n".join(parts)
-    return re.split(r"[{};]", head)[-1]
+    # 앞에서부터 읽으며 짝이 맞는 중괄호는 건너뛰고, 짝 없는 `}`나 `;` 뒤, 닫히지 않은 `{` 뒤를 문장의 시작으로 본다
+    start, stack = 0, []
+    for p, c in enumerate(head):
+        if c == "{":
+            stack.append(p)
+        elif c == "}":
+            if stack:
+                stack.pop()
+            else:
+                start = p + 1
+        elif c == ";" and not stack:
+            start = p + 1
+    if stack:
+        start = stack[-1] + 1
+    return head[start:]
 
 
 CELL_CALLBACK = re.compile(r"\bcellForItemAt\b|\bviewForSupplementaryElementOfKind\b")

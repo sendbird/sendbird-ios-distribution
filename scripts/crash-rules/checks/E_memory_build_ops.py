@@ -315,12 +315,20 @@ def _check_unbounded(path, text, lines, code):
         if not (process_wide or re.search(r"\bstatic\b", l)):
             continue
         n = re.escape(m.group(1))
-        grows = re.search(r"\b" + n + r"\s*(\.(insert|append|formUnion)\(|\[[^\]]+\]\s*=(?!=))", text)
+        grx = re.compile(r"\b" + n + r"\s*(\.(insert|append|formUnion)\(|\[[^\]]+\]\s*=(?!=))")
+        grows = [k for k, x in enumerate(code) if k != i and grx.search(x)]
         # 선언 줄의 초기값(= Set<String>())은 줄이는 곳이 아니다. 선언 줄을 빼고 찾는다.
-        rest = "\n".join(x for k, x in enumerate(lines) if k != i)
+        # 주석과 문자열을 지운 code에서 찾는다. `// seenKeys.removeAll()`은 줄이는 곳이 아니다.
+        rest = "\n".join(x for k, x in enumerate(code) if k != i)
         shrinks = re.search(r"\b" + n + r"\s*(\.(remove\w*|popFirst|popLast|subtract|filter|prefix|suffix|dropFirst)\b|\.count\s*[><]|\[[^\]]+\]\s*=\s*nil\b|=\s*(\[\s*:?\s*\]|Set|\w+\.(prefix|suffix)|\[\]))", rest)
-        if grows and not shrinks:
-            yield i + 1, f"`{m.group(1)}`에 계속 더하기만 하고 지우거나 상한을 두는 곳이 없습니다."
+        if shrinks:
+            continue
+        # 더하는 줄마다 알리고 선언 줄(과 윗줄)을 함께 넘긴다. 선언 줄에 한 번만 알리면 메서드에 더하는 줄만 새로 넣은
+        # PR에서 선언 줄이 바뀌지 않아 diff 범위에 가려지고, 기준 목록의 선언 지문이 새 쓰기를 가린다
+        # (ai-agent-ios #1078 Codex 리뷰).
+        decl = {i + 1, i} if i > 0 else {i + 1}
+        for k in grows:
+            yield k + 1, f"`{m.group(1)}`(선언 {i + 1}행)에 계속 더하기만 하고 지우거나 상한을 두는 곳이 없습니다.", decl
 
 
 # MEM-19: 로그 호출이 응답이나 원문 전체를 문자열로 만듦 (보간 안의 코드는 strip 뒤에도 남는다)

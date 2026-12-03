@@ -86,32 +86,60 @@ def _qname(expr):
 # ---------------------------------------------------------------- TWICE
 
 def _stored_closures(code, b, e):
-    """b~e 줄에서 만들어 두고 나중에 실행하는 클로저 본문의 ('{' 줄, 열, '}' 줄, 열) 목록.
-    `DispatchWorkItem { }`과 `let x = { }`처럼 대입한 클로저다. 바로 부르는 `{ }()`는 지금 실행되므로 뺀다."""
+    """b~e 줄에서 만들어 두고 나중에 실행하는 클로저 본문의 (이름, '{' 줄, 열, '}' 줄, 열) 목록.
+    `let work = DispatchWorkItem { }`과 `let x = { }`처럼 대입한 클로저다. 바로 부르는 `{ }()`, `{ }.perform()`과
+    인자로 바로 넘긴 `DispatchWorkItem { }`은 그 자리에서 실행하거나 제출하므로 뺀다. 이름을 못 찾으면 이름은 None이다."""
     out = []
-    rx = re.compile(r"\bDispatchWorkItem\b[^{\n]*\{|=\s*\{")
+    rx = re.compile(r"\bDispatchWorkItem\b[^{\n]*\{|(?<![=!<>])=\s*\{")
     for j in range(b, e + 1):
         for m in rx.finditer(code[j]):
             ci = m.end() - 1
-            ej = _match_brace(code, j, ci)
-            depth, ec = 0, None
-            for k in range(ci if ej == j else 0, len(code[ej])):
-                if ej == j and k < ci:
-                    continue
-                c = code[ej][k]
-                if c == "{":
-                    depth += 1
-                elif c == "}":
-                    depth -= 1
-                    if (ej != j and depth < 0) or (ej == j and depth == 0):
-                        ec = k
-                        break
+            # 여는 `{`부터 줄을 넘어 깊이를 세어 짝이 맞는 `}`의 (줄, 열)을 찾는다. 마지막 줄만 0부터 다시 세면
+            # 안쪽 블록의 `}`를 클로저의 끝으로 잘못 본다 (uikit-ios #1535 Kai 리뷰).
+            depth, ej, ec = 0, None, None
+            for jj in range(j, min(len(code), e + 1)):
+                for k in range(ci if jj == j else 0, len(code[jj])):
+                    c = code[jj][k]
+                    if c == "{":
+                        depth += 1
+                    elif c == "}":
+                        depth -= 1
+                        if depth == 0:
+                            ej, ec = jj, k
+                            break
+                if ec is not None:
+                    break
             if ec is None:
                 continue
-            if code[ej][ec + 1:].lstrip().startswith("("):
+            after = code[ej][ec + 1:].lstrip()
+            if after.startswith("(") or re.match(r"\.perform\s*\(", after):
                 continue
-            out.append((j, ci, ej, ec))
+            lhs = code[j][:m.start()]
+            if m.group(0).startswith("DispatchWorkItem"):
+                a = re.search(r"(?<![=!<>])=\s*$", lhs)
+                if not a:
+                    continue  # 인자로 바로 넘긴 work item: 넘기는 자리에서 제출된다
+                lhs = lhs[:a.start()]
+            n = re.search(r"(?:\b(?:let|var)\s+)?([\w.]*\w)\s*(?::[^=]*)?$", lhs)
+            out.append((_qname(n.group(1)) if n else None, j, ci, ej, ec))
     return out
+
+
+def _inside(spans, j, c):
+    return any((sj < j or (sj == j and sc < c)) and (j < ej or (j == ej and c < ec)) for _, sj, sc, ej, ec in spans)
+
+
+def _first_run(code, name, ej, ec, e, stored):
+    """저장한 클로저 name을 처음 부르거나 넘기는 (줄, 열). 다른 저장 클로저 안에서 쓴 것은 나중에 돌므로 뺀다."""
+    rx = re.compile(r"(?<![\w.])(?:self\.)?" + re.escape(name) + r"\b(?!\s*=[^=])")
+    for j in range(ej, e + 1):
+        for m in rx.finditer(code[j]):
+            if j == ej and m.start() <= ec:
+                continue
+            if _inside(stored, j, m.start()):
+                continue
+            return j, m.start()
+    return None
 
 
 # DispatchGroup 에서 enter 보다 먼저 나오는 leave (조기 종료 분기에서 enter 없이 leave)
@@ -121,16 +149,26 @@ def _check_leave_before_enter(path, text, lines, code):
         first_enter = {}
         for j in body:
             for m in re.finditer(r"([\w.]*\w)\.enter\(\)", code[j]):
-                first_enter.setdefault(_qname(m.group(1)), j)
+                first_enter.setdefault(_qname(m.group(1)), (j, m.start()))
         stored = _stored_closures(code, b, e)
         for j in body:
             for m in re.finditer(r"([\w.]*\w)\.leave\(\)", code[j]):
-                if any((sj < j or (sj == j and sc < m.start())) and (j < ej or (j == ej and m.start() < ec))
-                       for sj, sc, ej, ec in stored):
-                    continue  # 만들어 두고 나중에 실행하는 클로저 안: 선언 위치가 실행 순서가 아니다
                 g = _qname(m.group(1))
-                if g in first_enter and j < first_enter[g]:
-                    yield j + 1, f"{g}.leave()가 {g}.enter()보다 먼저 나옴. enter 없이 leave하면 dispatch_group_leave 불균형으로 종료"
+                if g not in first_enter:
+                    continue
+                owner = [x for x in stored if _inside([x], j, m.start())]
+                if not owner:
+                    if j < first_enter[g][0]:
+                        yield j + 1, f"{g}.leave()가 {g}.enter()보다 먼저 나옴. enter 없이 leave하면 dispatch_group_leave 불균형으로 종료"
+                    continue
+                # 만들어 두고 나중에 실행하는 클로저 안: 선언 위치가 아니라 처음 부르거나 넘기는 자리가 실행 순서다
+                cname, _, _, ej, ec = owner[-1]
+                if cname is None:
+                    continue
+                run = _first_run(code, cname, ej, ec, e, [x for x in stored if x is not owner[-1]])
+                if run and run < first_enter[g]:
+                    yield (run[0] + 1, f"{cname} 실행이 {g}.enter()보다 먼저 나옴. 그 안의 {g}.leave()가 enter 없이 불려 "
+                           f"dispatch_group_leave 불균형으로 종료", (j + 1,))
 
 
 # 목록에 넣은 handler 를 같은 함수에서 직접 부르고 목록에서는 빼지 않음

@@ -17,7 +17,8 @@ TYPE_OPEN = re.compile(r"\b(class|struct|enum|extension|actor|protocol)\b[^{]*$"
 FUNC_OPEN = re.compile(r"(\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bdeinit\b|\bsubscript\b|\bget\b|\bset\b|\bdidSet\b|\bwillSet\b|\bvar\b[^=]*:)[^{]*$")
 CTRL_OPEN = re.compile(r"^\s*(\}\s*)?(if|guard|for|while|switch|else|do|catch|repeat|defer|case|default)\b")
 # Task { … }와 Task.detached { … }. 안의 코드는 바깥 큐나 잠금이 끝난 뒤 다른 스레드에서 돈다.
-TASK_OPEN = re.compile(r"\bTask(\.detached)?\s*(<[^>{]*>)?\s*(\([^{]*\))?\s*$")
+# `Task.init { … }`과 `Task<Void, Never>.init { … }`도 같다 (chat-ios #1891 Kai 리뷰).
+TASK_OPEN = re.compile(r"\bTask\s*(<[^>{]*>)?\s*(\.(detached|init))?\s*(<[^>{]*>)?\s*(\([^{]*\))?\s*$")
 LOCK_CALL = re.compile(r"\b\w*([lL]ock|[mM]utex)\w*\.lock\(\)")
 UNLOCK_CALL = re.compile(r"\.unlock\(\)")
 VALUE_TYPES = {"Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
@@ -74,7 +75,7 @@ class Blocks:
     def _kind(head, stack, prev=""):
         t = TASK_OPEN.search(head)
         if t:
-            return "task_detached" if t.group(1) else "task"
+            return "task_detached" if t.group(3) == "detached" else "task"
         if SYNC_OPEN.search(head) and not re.search(r"\.global\s*\([^{]*$", head):
             return "sync"
         if TYPE_OPEN.search(head) and not re.search(r"\bin\s*$", head):
@@ -132,11 +133,12 @@ class Blocks:
         return bool(st) and st[-1] in ("type", "type_main", "type_actor")
 
 
-def _prev_attr(lines, i):
-    """선언 줄과 바로 윗줄의 attribute 문자열."""
-    s = lines[i]
+def _prev_attr(code, i):
+    """선언 줄과 바로 윗줄의 attribute 문자열. 주석과 문자열을 지운 code로 본다. `// @SBAAtomic`처럼 주석으로 막은
+    래퍼는 보호가 아니다 (ai-agent-ios #1078 Codex 리뷰)."""
+    s = code[i]
     if i > 0:
-        s = lines[i - 1] + " " + s
+        s = code[i - 1] + " " + s
     return s
 
 
@@ -148,10 +150,104 @@ def local_value_enums(code):
     return {m.group(1) for l in code for m in [re.search(r"\benum\s+(\w+)\s*:\s*(Int|UInt|String|Int64|Int32)\b", l)] if m}
 
 
-def stored_vars(lines, code, blocks):
-    """타입 본문에 바로 선언된 저장 var 목록: {이름: (줄, 타입 문자열, 보호 여부, 원문)}.
+TYPE_DECL = re.compile(r"\b(class|struct|enum|extension|actor)\s+([\w.]+)\s*(?:<[^>{]*>)?\s*(?::\s*([^{]*))?")
+
+
+class Types:
+    """한 파일의 타입 본문 범위, 같은 파일 안의 상속 관계와 typealias. 타입은 바깥 타입을 포함한 전체 경로
+    (`Left.State`)로 구분한다. 마지막 이름만 쓰면 `Left.State`와 `Right.State`가 한 타입이 된다
+    (ai-agent-ios #1078 Kai 리뷰). extension은 늘리는 타입의 본문으로 친다."""
+
+    def __init__(self, code, blocks):
+        decls = []
+        for k, l in enumerate(code):
+            m = TYPE_DECL.search(l)
+            if m and m.group(2) not in ("var", "func", "let", "subscript", "init"):
+                decls.append((k, body_end(code, blocks, k), m.group(1), m.group(2), m.group(3)))
+        # extension이 아닌 타입은 감싼 타입의 경로 뒤에 이름을 붙인다 (선언 순서라 바깥 타입이 먼저 나온다)
+        self.spans = []
+        inherit = []
+        for k, e, kind, name, inh in decls:
+            if kind == "extension":
+                continue
+            outer = max(((s0, q) for s0, e0, q in self.spans if s0 < k < e0), default=None)
+            qual = f"{outer[1]}.{name}" if outer else name
+            self.spans.append((k, e, qual))
+            if kind == "class" and inh:
+                inherit.append((qual, inh))
+        self.names = {q for _, _, q in self.spans}
+        # extension은 파일 맨 바깥에만 온다. 적힌 경로가 이 파일의 타입이면 그 타입, 아니면 앞의 모듈 이름을 떼어 본다.
+        for k, e, kind, name, inh in decls:
+            if kind != "extension":
+                continue
+            parts = name.split(".")
+            qual = next((".".join(parts[n:]) for n in range(len(parts)) if ".".join(parts[n:]) in self.names), name)
+            self.spans.append((k, e, qual))
+        self.spans.sort()
+        self.names = {q for _, _, q in self.spans}
+        self.supers = {}
+        for qual, inh in inherit:
+            for p in inh.split(","):
+                p = re.sub(r"<.*", "", p).strip()
+                r = self.lookup(p, qual.rsplit(".", 1)[0] if "." in qual else "")
+                if r:
+                    self.supers.setdefault(qual, []).append(r)
+        self.alias = {}
+        for k, l in enumerate(code):
+            a = re.search(r"\btypealias\s+(\w+)\s*(?:<[^>=]*>)?\s*=\s*([\w.]+)\s*$", l)
+            if a:
+                ctx = self.at(k) or ""
+                r = self.lookup(a.group(2), ctx)
+                if r:
+                    self.alias[f"{ctx}.{a.group(1)}" if ctx else a.group(1)] = r
+
+    def lookup(self, written, ctx):
+        """ctx 타입 안에서 적은 타입 이름 written이 가리키는 이 파일의 타입 경로. 안쪽 범위부터 찾는다. 없으면 None."""
+        parts = ctx.split(".") if ctx else []
+        for n in range(len(parts), -1, -1):
+            cand = ".".join(parts[:n] + [written])
+            if cand in self.names:
+                return cand
+        return None
+
+    def at(self, j):
+        """j번째 줄을 품은 가장 안쪽 타입의 경로. 타입 밖이면 None."""
+        best = None
+        for s0, e0, n in self.spans:
+            if s0 < j < e0 and (best is None or s0 > best[0]):
+                best = (s0, n)
+        return best[1] if best else None
+
+    def inside(self, qual, j):
+        return any(s0 < j < e0 for s0, e0, n in self.spans if n == qual)
+
+    def refs(self, qual, j):
+        """j번째 줄에서 qual 타입을 가리킬 수 있는 이름들. 전체 경로와, j를 품은 바깥 타입 안에서 쓰는 짧은 경로다."""
+        parts = qual.split(".")
+        return {qual} | {".".join(parts[n:]) for n in range(1, len(parts)) if self.inside(".".join(parts[:n]), j)}
+
+    def lineage(self, name):
+        """name과 같은 파일에 있는 그 조상 타입들 (가까운 순)."""
+        out = []
+        while name and name not in out:
+            out.append(name)
+            name = next(iter(self.supers.get(name, ())), None)
+        return out
+
+    def resolve(self, owner, name, table):
+        """owner 타입(과 같은 파일의 조상)에서 선언한 name의 table 키. 없으면 None."""
+        for o in self.lineage(owner):
+            if (o, name) in table:
+                return (o, name)
+        return None
+
+
+def stored_vars(lines, code, blocks, types=None):
+    """타입 본문에 바로 선언된 저장 var 목록: {(타입 이름, 이름): (줄, 타입 문자열, 보호 여부, 원문)}.
+    같은 파일의 여러 타입에 같은 이름이 있으면 타입별로 따로 둔다 (ai-agent-ios #1078 Codex 리뷰).
     weak 참조와 같은 파일의 raw 값 enum은 보호된 것으로 친다."""
     out = {}
+    types = types or Types(code, blocks)
     enums = local_value_enums(code)
     for i, l in enumerate(code):
         if "var " not in l or not blocks.member_level(i):
@@ -164,10 +260,10 @@ def stored_vars(lines, code, blocks):
         name, typ, init = m.group(1), (m.group(2) or "").strip(), (m.group(4) or "")
         if "static " in l or "class var" in l:
             continue
-        attr = _prev_attr(lines, i)
+        attr = _prev_attr(code, i)
         prot = bool(re.search(WRAP, attr)) or "nonisolated(unsafe)" in l or re.search(r"\bweak\b", l) is not None \
             or (typ or "").strip().rstrip("?!") in enums
-        out.setdefault(name, (i, typ or init, prot, lines[i]))
+        out.setdefault((types.at(i), name), (i, typ or init, prot, lines[i]))
     return out
 
 
@@ -261,7 +357,8 @@ UPDATE_FUNC = r"\bfunc\s+(update\w*|merge\w*|apply\w*)\s*(<[^>]*>)?\s*\("
 
 def _check_update_unprotected(path, text, lines, code):
     b = Blocks(code)
-    sv = stored_vars(lines, code, b)
+    types = Types(code, b)
+    sv = stored_vars(lines, code, b, types)
     if not sv:
         return
     for i, l in enumerate(code):
@@ -271,9 +368,10 @@ def _check_update_unprotected(path, text, lines, code):
         for j in range(i + 1, min(end, len(code))):
             for m in re.finditer(r"(?:^|[^\w.$])(?:self\.)?(\w+)\s*(=|\+=|-=)(?!=)", code[j]):
                 name = m.group(1)
-                if name not in sv:
+                key = types.resolve(types.at(j), name, sv)
+                if key is None:
                     continue
-                _, typ, prot, _ = sv[name]
+                _, typ, prot, _ = sv[key]
                 if prot or is_value_type(typ):
                     continue
                 if b.protected(j, m.start(1)):
@@ -338,7 +436,7 @@ def _check_mixed_model(path, text, lines, code):
         return
     b = Blocks(code)
     sv = stored_vars(lines, code, b)
-    for n, (i, typ, prot, raw) in sorted(sv.items(), key=lambda kv: kv[1][0]):
+    for (_, n), (i, typ, prot, raw) in sorted(sv.items(), key=lambda kv: kv[1][0]):
         if prot or is_value_type(typ) or not typ:
             continue
         if re.search(r"\b(weak|unowned)\b|\blazy\b", code[i]):
@@ -367,12 +465,14 @@ SWAP_FILES = r"(Manager|Main|Collector|Client|Configuration|Router|Dispatcher|Re
 
 def _check_swap_new_object(path, text, lines, code):
     b = Blocks(code)
-    sv = stored_vars(lines, code, b)
+    types = Types(code, b)
+    sv = stored_vars(lines, code, b, types)
     for i, l in enumerate(code):
         m = re.match(r"^\s*(?:self\.)?(\w+)\s*=\s*(?:self\.)?([A-Z]\w*(?:\.\w+)*\s*\(|create\w*\(|make\w*\()", l)
-        if not m or m.group(1) not in sv:
+        key = types.resolve(types.at(i), m.group(1), sv) if m else None
+        if key is None:
             continue
-        _, typ, prot, raw = sv[m.group(1)]
+        _, typ, prot, raw = sv[key]
         if prot or is_value_type(typ) or re.search(r"\b(weak|unowned|lazy)\b", raw):
             continue
         if re.match(r"\s*(Int|Bool|Double|String|Date|UUID|Set|Array|Dictionary|\[)", typ):
@@ -386,25 +486,10 @@ def _check_swap_new_object(path, text, lines, code):
 # SHARED: 공유 컬렉션과 전역 상태 동시 접근
 # ---------------------------------------------------------------------------
 
-def _owner_spans(code, b, i):
-    """i번째 줄 선언을 품은 타입의 이름과, 같은 파일에서 그 타입의 본문(타입 선언과 extension)이 차지하는 줄 범위들.
-    타입 안이 아니면 None."""
-    d = b.depth(i)
-    for j in range(i - 1, -1, -1):
-        m = re.search(r"\b(class|struct|enum|extension|actor)\s+([\w.]+)", code[j])
-        if m and b.depth(j) == d - 1 and body_end(code, b, j) > i:
-            name = m.group(2).split(".")[-1]
-            spans = [(k, body_end(code, b, k)) for k, l in enumerate(code)
-                     if re.search(r"\b(class|struct|enum|extension|actor)\s+(?:[\w.]+\.)?" + re.escape(name) + r"\b", l)]
-            return name, spans
-        if b.depth(j) < d - 1:
-            return None
-    return None
-
-
 # SHARED-01: 잠금 없는 static var (컬렉션이나 참조형)
 def _check_static_var(path, text, lines, code):
     b = Blocks(code)
+    types = None
     for i, l in enumerate(code):
         m = re.search(r"\bstatic\s+(?:(?:private|fileprivate|internal|public)(?:\(set\))?\s+)*var\s+(\w+)\s*(:\s*([^={]+))?(=\s*(.*))?$", l)
         if not m:
@@ -422,7 +507,7 @@ def _check_static_var(path, text, lines, code):
             and not re.match(r"[\w.]+\.Type\b", typ)
         if not (coll or inst):
             continue
-        attr = _prev_attr(lines, i)
+        attr = _prev_attr(code, i)
         if re.search(WRAP, attr):
             continue
         if b.protected(i):
@@ -439,26 +524,49 @@ def _check_static_var(path, text, lines, code):
         # 한 줄에 쓰기가 여럿이면 모두 본다. `lock.withLock { cache[a] = 1 }; cache[b] = 2`의 두 번째 쓰기는 보호 밖이다.
         # 쓰기는 선언한 타입 안(이름만, self., Self., 타입 이름.)과 밖의 `타입 이름.변수`만 센다. 같은 파일의 다른 타입에
         # 같은 이름의 static var가 있으면 그 타입의 쓰기는 이 선언의 것이 아니다 (chat-ios #1891, uikit-ios #1535 Kai 리뷰).
-        owner = _owner_spans(code, b, i)
-        in_rx = out_rx = wrx
-        if owner:
+        types = types or Types(code, b)
+        oq = types.at(i)
+        owner = None
+        rx_cache = {}
+        if oq:
+            # 같은 파일에서 이 타입을 상속한 자식, 손자 타입(과 그 extension)과 typealias도 같은 저장소를 쓴다.
+            # 자기 static var name을 따로 선언한 타입은 그 선언의 몫이라 뺀다 (auth-ios #234, uikit-ios #1535,
+            # ai-agent-ios #1078 Damon 리뷰).
+            own = re.compile(r"\bstatic\s+(?:[\w()]+\s+)*var\s+" + re.escape(name) + r"\b")
+            family = {oq}
+            for t in types.names:
+                if t != oq and oq in types.lineage(t) and not any(
+                        own.search(code[k]) and types.at(k) == t for s0, e0, n in types.spans if n == t for k in range(s0, e0)):
+                    family.add(t)
+            family |= {a for a, t in types.alias.items() if t in family}
+            owner = (oq, [(s0, e0) for s0, e0, n in types.spans if n in family])
             tail = wrx.pattern.split(r"(?:Self\.|\w+\.)?", 1)[1]
-            # 타입 안의 `self.`도 센다. static 메서드에서 `self`는 타입 자신이다.
-            in_rx = re.compile(r"(?<![\w.])(?:[Ss]elf\.|" + re.escape(owner[0]) + r"\.)?" + tail)
-            out_rx = re.compile(r"(?<![\w.])" + re.escape(owner[0]) + r"\." + tail)
 
         def rx_at(k):
-            return in_rx if not owner or any(s0 <= k < e0 for s0, e0 in owner[1]) else out_rx
+            if not owner:
+                return wrx
+            inner = any(s0 < k < e0 for s0, e0 in owner[1])
+            # 그 줄에서 이 타입을 가리킬 수 있는 이름. 중첩 타입은 전체 경로와, 바깥 타입 안에서 쓰는 짧은 경로다.
+            names = frozenset(r for q in family for r in types.refs(q, k))
+            if (names, inner) not in rx_cache:
+                alt = "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+                # 타입 안에서는 이름만 쓴 것과 `self.`도 센다. static 메서드에서 `self`는 타입 자신이다.
+                rx_cache[(names, inner)] = re.compile(r"(?<![\w.])" + (r"(?:[Ss]elf\.|(?:" + alt + r")\.)?" if inner
+                                                                     else r"(?:" + alt + r")\.") + tail)
+            return rx_cache[(names, inner)]
         writes = [k for k, l2 in enumerate(code)
-                  if k != i and any(not b.protected(k, mw.start()) for mw in rx_at(k).finditer(l2))]
+                  if k != i and name in l2 and any(not b.protected(k, mw.start()) for mw in rx_at(k).finditer(l2))]
         # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
         # 선언 줄(과 attribute가 있는 윗줄)도 함께 넘긴다. PR이 선언의 보호(@Atomic, nonisolated(unsafe))만 지워도
         # diff 범위가 쓰는 줄의 경고를 버리지 않는다.
         # 윗줄은 지금 무엇이든 넘긴다. `@InternalAtomic`을 빈 줄이나 주석으로 바꾼 PR도 잡아야 하기 때문이다.
         # 윗줄의 일반 주석만 고친 PR은 scan.py가 base에도 같은 경고가 있는지 보고 걸러 낸다.
         decl = {i + 1, i} if i > 0 else {i + 1}
+        # 경고와 기준 목록 지문을 선언한 타입과 이름으로 구분한다. 두 타입의 이름과 쓰기 줄이 같으면 줄 글자만으로는
+        # 보호를 A에서 B로 옮긴 PR의 새 A 경고가 기존 B 경고로 가려진다 (chat-ios #1891, uikit-ios #1535 외 Damon 리뷰).
+        full = f"{owner[0]}.{name}" if owner else name
         for k in writes:
-            yield k + 1, f"잠금 없는 static var {name}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl
+            yield k + 1, f"잠금 없는 static var {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl, full
 
 
 # SHARED-02: NSMapTable, NSHashTable, NSMutable* 컨테이너를 잠금 밖에서 고치거나 순회함
@@ -500,35 +608,41 @@ COLL_INIT = re.compile(r"^\s*(\[\s*:?\s*\]|Set<.*>\(\)|\[.*\]\(\)|Dictionary<.*>
 
 def _check_shared_collection(path, text, lines, code):
     b = Blocks(code)
-    sv = stored_vars(lines, code, b)
+    types = Types(code, b)
+    sv = stored_vars(lines, code, b, types)
     names = {}
-    for n, (i, typ, prot, raw) in sv.items():
+    for key, (i, typ, prot, raw) in sv.items():
         if prot:
             continue
         if COLL_TYPE.match(typ) or COLL_INIT.match(typ):
-            names[n] = i
+            names[key] = i
     if not names:
         return
-    rx = re.compile(r"(?<![\w.$])(?:self\.)?(" + "|".join(map(re.escape, names)) + r")\s*\??\s*"
+    rx = re.compile(r"(?<![\w.$])(?:self\.)?(" + "|".join(sorted({re.escape(n) for _, n in names})) + r")\s*\??\s*"
                     r"(\[[^\]]*\]\s*(=|\+=|-=)(?!=)|\.(append|insert|remove\w*|update\w*|formUnion|subtract|merge|sort|reverse|popLast|popFirst|swapAt)\s*\(|(\+=|-=)|=(?!=)\s*\S)")
     writes = {}
     for i, l in enumerate(code):
         for m in rx.finditer(l):
             n = m.group(1)
+            # 쓰는 줄을 품은 타입(과 같은 파일의 조상)이 선언한 프로퍼티에만 잇는다
+            key = types.resolve(types.at(i), n, sv)
+            if key not in names:
+                continue
             if b.in_init(i, m.start()) or b.protected(i, m.start()):
                 continue
             if re.search(r"\b(let|var)\s+" + n + r"\b", l):
                 continue
-            if i + 1 not in writes.setdefault(n, []):
-                writes[n].append(i + 1)
+            if i + 1 not in writes.setdefault(key, []):
+                writes[key].append(i + 1)
     # 잠금 밖에서 쓰는 줄마다 알린다. 선언 줄에 한 번만 알리면 메서드에 쓰기를 새로 더한 PR에서
     # 선언 줄이 바뀌지 않아 diff 범위에 가려진다 (ai-agent-ios #1078 Codex 리뷰).
     # SHARED-01처럼 선언 줄과 그 윗줄도 함께 넘겨, 선언의 보호만 지운 PR도 쓰는 줄의 경고를 낸다.
-    for n, ws in sorted(writes.items(), key=lambda kv: names[kv[0]]):
-        i = names[n]
+    for key, ws in sorted(writes.items(), key=lambda kv: names[kv[0]]):
+        i = names[key]
         decl = {i + 1, i} if i > 0 else {i + 1}
+        full = f"{key[0]}.{key[1]}" if key[0] else key[1]
         for w in ws:
-            yield w, f"공유 객체의 컬렉션 {n}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl
+            yield w, f"공유 객체의 컬렉션 {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl, full
 
 
 # SHARED-04: 여러 스레드가 쓰는 큐, 세션, 잠금, 중복 제거기를 lazy var로 만듦 (처음 접근이 겹치면 둘이 생김)
@@ -636,7 +750,7 @@ def _check_safe_storage(path, text, lines, code):
 # SAFE-02: 안에 큐가 있는 struct(SortedArray)를 보호 없는 저장 var로 들고 있음
 def _check_inner_queue_struct(path, text, lines, code):
     b = Blocks(code)
-    for n, (i, typ, prot, raw) in stored_vars(lines, code, b).items():
+    for (_, n), (i, typ, prot, raw) in stored_vars(lines, code, b).items():
         if prot or not re.match(r"\s*SortedArray<", typ):
             continue
         if re.search(r"\{\s*$", code[i]):

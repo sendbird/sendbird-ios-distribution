@@ -78,17 +78,111 @@ def _calls(code, a, b, name):
     return [j for j in range(a, b + 1) if rx.search(code[j]) and not FUNC_RE.search(code[j])]
 
 
+TYPE_RE = re.compile(r"\b(class|struct|enum|extension|actor|protocol)\s+(\w+)")
+
+
+def _split_top(text):
+    """괄호 바깥의 쉼표로 나눈다. `() -> Void`의 `>`는 꺾쇠로 세지 않는다."""
+    parts, depth, cur, prev = [], 0, "", ""
+    for c in text:
+        if c in "([" or (c == "<"):
+            depth += 1
+        elif c in ")]" or (c == ">" and prev != "-"):
+            depth -= 1
+        if c == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += c
+        prev = c
+    if cur.strip():
+        parts.append(cur)
+    return parts
+
+
+def _paren_text(code, i, col, limit=10):
+    """i번째 줄 col열의 '('부터 짝이 맞는 ')'까지 안쪽 글자와 ')' 뒤의 같은 줄 글자. 못 찾으면 (None, "")."""
+    depth, out = 0, ""
+    for j in range(i, min(len(code), i + limit)):
+        line = code[j]
+        for k in range(col if j == i else 0, len(line)):
+            c = line[k]
+            if c == "(":
+                depth += 1
+                if depth == 1:
+                    continue
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    return out, line[k + 1:]
+            out += c
+        out += "\n"
+    return None, ""
+
+
+def _decls(code):
+    """같은 파일의 func 선언: {"owner", "name", "s", "e", "params": [(이름표, 기본값 있음)], "locals": 매개변수 이름}."""
+    types = [(i, _body_end(code, i), m.group(2)) for i, l in enumerate(code)
+             for m in [TYPE_RE.search(l)] if m and m.group(2) not in ("var", "func", "let")]
+    out = []
+    for i, l in enumerate(code):
+        m = FUNC_RE.search(l)
+        if not m:
+            continue
+        inside = [(s0, n) for s0, e0, n in types if s0 < i <= e0]
+        owner = max(inside)[1] if inside else None
+        text, _ = _paren_text(code, i, l.find("(", m.start(1)))
+        params, names = [], set()
+        for seg in _split_top(text or ""):
+            pm = re.match(r"\s*(?:@\w+\s+)*(\w+)(?:\s+(\w+))?\s*:", seg)
+            if not pm:
+                continue
+            params.append((pm.group(1), "=" in seg.split(":", 1)[1]))
+            names.add(pm.group(2) or pm.group(1))
+        out.append({"owner": owner, "name": m.group(1), "s": i, "e": _body_end(code, i), "params": params, "locals": names})
+    return out
+
+
+def _fits(decl, code, j, name):
+    """j번째 줄의 name(...) 호출이 decl의 인자 이름표와 맞는지. 호출을 다 읽지 못하면 맞는 것으로 본다."""
+    m = re.search(r"(\bself\??\.|(^|[^\.\w]))" + re.escape(name) + r"\(", code[j])
+    text, after = _paren_text(code, j, m.end() - 1, limit=1)
+    if text is None or after.lstrip().startswith("{"):
+        return True  # 여러 줄 호출이나 뒤따르는 클로저 인자
+    labels = []
+    for seg in _split_top(text):
+        lm = re.match(r"\s*(\w+)\s*:(?!:)", seg)
+        labels.append(lm.group(1) if lm else "_")
+    k = 0
+    for c in labels:
+        while k < len(decl["params"]) and decl["params"][k][0] != c and decl["params"][k][1]:
+            k += 1
+        if k >= len(decl["params"]) or decl["params"][k][0] != c:
+            return False
+        k += 1
+    return all(d for _, d in decl["params"][k:])
+
+
+def _calls_to(code, caller, callee, decls, a=None):
+    """caller 본문에서 callee로 이어지는 호출 줄. 같은 타입(타입 밖 함수는 그 타입에 같은 이름이 없을 때)의
+    같은 시그니처 함수로만 잇고, caller의 매개변수(콜백) 이름과 같은 호출은 잇지 않는다 (ai-agent-ios #1077 Codex 리뷰)."""
+    name = callee["name"]
+    if name in caller["locals"]:
+        return []
+    if callee["owner"] != caller["owner"]:
+        if callee["owner"] is not None or any(d["owner"] == caller["owner"] and d["name"] == name for d in decls):
+            return []
+    return [j for j in _calls(code, caller["s"] + 1 if a is None else a, caller["e"], name) if _fits(callee, code, j, name)]
+
+
 def _try_lock_then_recurse(path, text, lines, code):
     # guard lock.try() else { return }로 잠금을 잡은 함수 A가, 잠금을 쥔 채 A 자신이나 A가 부르는 같은 파일의 함수(응답 처리 함수)를
     # 거쳐 A를 다시 부르면, 두 번째 try가 실패해 그냥 돌아가고 잠금은 영영 풀리지 않는다. 바로 앞 3줄에서 unlock하면 통과.
-    funcs = {}
-    for i, l in enumerate(code):
-        m = FUNC_RE.search(l)
-        if m and m.group(1) not in funcs:
-            funcs[m.group(1)] = (i, _body_end(code, i))
-    for name, (s, e) in funcs.items():
+    # 함수는 소유 타입과 시그니처로 구분한다. 이름만으로 이으면 다른 타입의 같은 이름 메서드를 따라가 오탐을 낸다.
+    decls = _decls(code)
+    for x, A in enumerate(decls):
         lock = None
-        for j in range(s + 1, e + 1):
+        for j in range(A["s"] + 1, A["e"] + 1):
             lm = re.search(r"\bguard\s+(self\.)?(\w+)\.try\(\)\s*else", code[j])
             if lm:
                 lock, lock_line = lm.group(2), j
@@ -96,23 +190,21 @@ def _try_lock_then_recurse(path, text, lines, code):
         if not lock:
             continue
         # A에서 닿는 같은 파일 함수(세 단계까지)
-        reach, frontier = {name}, [name]
+        reach, frontier = {x}, [x]
         for _ in range(3):
             nxt = []
             for f in frontier:
-                fs, fe = funcs[f]
-                for g in funcs:
-                    if g not in reach and _calls(code, fs + 1, fe, g):
+                for g, G in enumerate(decls):
+                    if g not in reach and _calls_to(code, decls[f], G, decls):
                         reach.add(g)
                         nxt.append(g)
             frontier = nxt
         for f in sorted(reach):
-            fs, fe = funcs[f]
-            start = lock_line + 1 if f == name else fs + 1
-            for j in _calls(code, start, fe, name):
+            F = decls[f]
+            for j in _calls_to(code, F, A, decls, lock_line + 1 if f == x else None):
                 if any(re.search(r"\b" + re.escape(lock) + r"\.unlock\(\)", code[k]) for k in range(max(0, j - 3), j)):
                     continue
-                yield j + 1, f"{lock}.try()로 잡은 잠금을 쥔 채 {name}()를 다시 부름. 두 번째 try가 실패해 잠금이 풀리지 않음"
+                yield j + 1, f"{lock}.try()로 잡은 잠금을 쥔 채 {A['name']}()를 다시 부름. 두 번째 try가 실패해 잠금이 풀리지 않음"
 
 
 RULES = [

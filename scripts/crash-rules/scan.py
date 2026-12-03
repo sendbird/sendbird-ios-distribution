@@ -22,12 +22,14 @@ diff 모드의 범위: 걸린 줄이 바뀐 줄이거나, 걸린 줄을 감싼 �
 
 기준 목록(baseline.json): [{"fp": 지문, "rule": 규칙, "file": 경로, "count": 횟수}]. 같은 줄 모양이 한 파일에
 여러 번 있으면 지문이 같으므로 횟수로 센다. 횟수보다 많이 걸리면 늘어난 만큼 새 위반이다.
+지문은 규칙, 경로, 줄 글자로 만든다. check가 구분 키를 내면(SHARED-01, SHARED-03의 `타입.변수`) 그것도 넣는다.
 
 규칙 하나의 모양:
   {"id": "FIELD-01", "type": "field", "level": "error" | "warning",
    "title": "한 줄 설명", "files": r"정규식(경로)", "skip_files": r"정규식(경로)",
    "regex": r"정규식(줄 단위)" 또는 "check": 함수(path, text, lines, code) -> [(줄 번호, 메시지)],
             # (줄 번호, 메시지, 기대는 다른 줄 번호들)도 된다. diff 모드는 그 줄이 바뀌어도 위반을 본다
+            # (줄 번호, 메시지, 기대는 다른 줄 번호들, 구분 키)면 구분 키가 지문에 들어간다
    # 둘 다 있으면 scan.py는 check를 쓰고, regex는 SwiftLint 설정을 만들 때만 쓴다
    "multiline": True  # regex를 줄 단위가 아니라 파일 전체에 건다. 걸린 위치의 첫 줄을 보고한다
    "unless": r"정규식(같은 줄이나 앞뒤 문맥에 있으면 통과)", "context": 3,
@@ -339,11 +341,16 @@ def _ruby_heredoc_here(before, local_vars):
     return b[-1] in "=(,[{:?|&!+-*/%<>~^;"  # `a<<b`처럼 붙여 쓴 값 뒤는 더하기
 
 
-# YAML 값이 시작하는 자리: 줄 처음, `- ` 뒤, `key: ` 바로 뒤, 흐름 표기 `[`, `{`, `,` 바로 뒤. 앞에 글자가 더 있으면 값의 중간이다.
-# YAML 값이 시작하는 자리. 키는 따옴표 없는 키와 따옴표 키(`"description":`, `'name':`) 모두 받고, 값 앞의 태그(`!!str`)와
-# 앵커(`&a`)를 건너뛴다 (desk-ios #107 Damon 리뷰).
-YAML_VALUE_START = re.compile(r"\s*(?:-\s+)*(?:(?:[^'\"#\s][^'\"#]*?|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^']|'')*')\s*:\s+(?:-\s+)*)?"
-                              r"(?:[!&]\S*\s+)*|.*[\[{,]\s*")
+# YAML 값이 시작하는 자리: 줄 처음, `- ` 뒤, `key: ` 바로 뒤, 흐름 표기 `[`, `{`, `,` 바로 뒤(그 뒤의 `key: `도 같다).
+# 앞에 글자가 더 있으면 값의 중간이다. 키는 따옴표 없는 키와 따옴표 키(`"description":`, `'name':`) 모두 받고,
+# 값 앞의 태그(`!!str`)와 앵커(`&a`)를 건너뛴다 (desk-ios #107 Damon 리뷰).
+# 따옴표 키 안의 이스케이프(`"a\"b"`, `"\u0064"`)는 백슬래시 하나로 시작한다. 흐름 맵의 따옴표 키는 `{"k":"v"}`처럼
+# `:` 뒤에 공백 없이 값이 올 수 있다. 따옴표 없는 키에는 공백 뒤가 아닌 `#`과 따옴표가 들어갈 수 있다(`a#b`, `it's`)
+# (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078, sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
+_YAML_KEY = r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|[^'\"#\s{}\[\],](?:[^:#\n]|(?<=\S)#|:(?=\S))*?)"
+YAML_VALUE_START = re.compile(r"(?:\s*(?:-\s+)*|.*[\[{,]\s*)"
+                              r"(?:" + _YAML_KEY + r"\s*:(?:\s+|(?<=[\"']:))(?:-\s+)*)?"
+                              r"(?:[!&]\S*\s+)*")
 
 
 def script_comment_lines(path, lines):
@@ -389,17 +396,15 @@ def script_comment_lines(path, lines):
             else:
                 block = None
         in_block = block_of[n] is not None
-        one_line_scope = None
+        new_scope = None
         if ruby and q is None and pct is None:
             # def, class, module 본문은 바깥 지역 변수를 보지 못하는 새 범위다. 앞 메서드의 `payload = []`가
             # 다른 메서드의 `payload <<DOC`를 더하기로 만들지 않는다 (ai-agent-ios #1078 Kai 리뷰).
+            # 한 줄로 끝나는 메서드(`def reset; end # helper`)인지는 줄 끝 주석을 뗀 코드로 아래에서 정한다.
             sm = re.match(r"(\s*)(?:(?:private|protected|public)\s+)?(?:def|class|module)\b", l)
             em = re.match(r"(\s*)end\b", l)
             if sm:
-                if re.search(r"\bend\s*$", l):
-                    one_line_scope = local_vars
-                else:
-                    scopes.append((len(sm.group(1)), local_vars))
+                new_scope = (len(sm.group(1)), local_vars)
                 local_vars = set()
             elif em and scopes and scopes[-1][0] == len(em.group(1)):
                 local_vars = scopes.pop()[1]
@@ -492,12 +497,16 @@ def script_comment_lines(path, lines):
         if ruby:
             code_part = l[:len(l) - len(cut)] if cut else l
             local_vars.update(_ruby_assigned(code_part))
-            if one_line_scope is not None:
-                local_vars = one_line_scope
+            if new_scope is not None:
+                if re.search(r"\bend\s*$", code_part):
+                    local_vars = new_scope[1]  # 같은 줄에서 끝난 메서드: 바깥 범위로 돌아간다
+                else:
+                    scopes.append(new_scope)
         out.append(cut if re.match(r"(#|//)\s*crash-rule:ignore\b", cut) else "")
         if kind == "yaml" and block is None and not q:
             code = (l[:len(l) - len(cut)] if cut else l).rstrip()
-            if re.search(r"(:|^\s*-)\s*(!\S*\s+)?[|>][1-9+-]{0,2}$", code):
+            # 블록 표시 앞의 태그와 앵커(`key: !!str |`, `key: &a |`)는 건너뛴다 (chat-ios #1891 Damon 리뷰)
+            if re.search(r"(:|^\s*-)\s*([!&]\S*\s+)*[|>][1-9+-]{0,2}$", code):
                 block = (len(l) - len(l.lstrip()), n)
     for n, start in enumerate(block_of):
         if start is not None and out[n] and (n + 1 >= len(lines) or block_of[n + 1] != start):
@@ -768,7 +777,8 @@ def gone_hits(root, rules, gone):
 
 
 def fingerprint(h):
-    return hashlib.sha1(f'{h["rule"]}|{h["file"]}|{h["text"].strip()}'.encode()).hexdigest()[:16]
+    key = f'|{h["key"]}' if h.get("key") else ""
+    return hashlib.sha1(f'{h["rule"]}|{h["file"]}|{h["text"].strip()}{key}'.encode()).hexdigest()[:16]
 
 
 def scan(root, rules, only_files=None):
@@ -790,15 +800,19 @@ def scan(root, rules, only_files=None):
         code = _cached_strip(os.path.join(root, path), text, lines) if path.endswith(".swift") else lines
         notes = directive_lines(path, text, lines)
         for r in rules:
-            # check는 (줄, 메시지)나 (줄, 메시지, 기대는 다른 줄들)을 낸다
+            # check는 (줄, 메시지)나 (줄, 메시지, 기대는 다른 줄들)이나 (줄, 메시지, 기대는 다른 줄들, 구분 키)를 낸다.
+            # 구분 키는 줄 글자가 같아도 다른 위반(예: 두 타입의 같은 이름 static var)을 기준 목록에서 나누는 값이다.
             for n, msg, *rest in run_rule(r, path, text, lines, code):
                 also = rest[0] if rest else ()
+                key = rest[1] if len(rest) > 1 else None
                 if suppressed(notes, n, r["id"]):
                     continue
                 h = {"rule": r["id"], "type": r["type"], "level": r["level"], "file": path, "line": n,
                      "text": lines[n - 1] if 0 < n <= len(lines) else "", "message": msg}
                 if also:
                     h["also"] = sorted(also)
+                if key:
+                    h["key"] = key
                 h["fp"] = fingerprint(h)
                 hits.append(h)
     return hits
