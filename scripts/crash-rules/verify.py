@@ -42,17 +42,166 @@ CHILD_CONFIG = re.compile(r"^child_config:\s*(['\"]?)" + re.escape(LINT_FILE) + 
 CONFIG_ARG = re.compile(r"--config[ =]+(['\"]?)" + re.escape(LINT_FILE) + r"\1(\s|$)")
 # 빌드 스크립트가 만든 .swiftlint.yml 끝에 child_config 줄을 붙이는 경우. --config를 주면 SwiftLint가 하위 폴더의
 # .swiftlint.yml을 읽지 않아, 하위 설정이 있는 repo(uikit)는 이 방식으로 연결한다.
-# 출력되는 줄이 child_config로 시작해야 연결이다. 여는 따옴표나 \n 바로 뒤, 또는 따옴표 없이 echo 바로 뒤에
-# 와야 한다. `# child_config:`처럼 주석으로 출력하거나 들여써서 출력하면 SwiftLint가 맨 위 키로 읽지 않는다.
-# 따옴표 없는 printf는 첫 인자 `child_config:`만 형식으로 출력하고 파일 이름은 버려서 연결로 보지 않는다 (chat-ios #1891 리뷰).
-APPEND_CHILD = re.compile(r"(['\"]|\\n|\becho\s+)child_config:\s*['\"]?" + re.escape(LINT_FILE) + r"\b.*>>\s*['\"]?(\S*/)?\.swiftlint\.yml['\"]?(\s|$)")
+# 글자 모양으로 판단하지 않고 셸이 실제로 하는 일을 따라간다. 줄을 명령으로 나누고, `.swiftlint.yml`에 덧붙이는(>>)
+# echo나 printf 명령이 출력할 글자를 만든 뒤, 그 안에 맨 위 키 `child_config:` 줄이 있는지 본다.
+# 그래서 아래는 모두 연결이 아니다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1077과 #1078, uikit-ios #1535 리뷰).
+#   `echo echo child_config: …`(출력이 `echo child_config: …`), `printf child_config: …`(파일 이름을 버림),
+#   `echo child_config: … # >> .swiftlint.yml`(주석), `echo child_config: …; echo noop >> .swiftlint.yml`(다른 명령),
+#   `printf '# child_config: …'`, `printf '  child_config: …'`(주석이나 들여쓴 줄)
+SH_OPS = ("&>>", "&&", "||", ";;", ">>", "&>", ">|", ">&", "<&", "<<", ";", "&", "|", "(", ")", "<", ">")
+SH_SPLIT = {"&&", "||", ";;", ";", "&", "|", "(", ")"}
+SH_STDOUT = {">", ">>", ">|", "&>", "&>>", ">&"}
+SH_LEADING = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"}
+SH_ESC = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"'}
+
+
+def sh_words(line):
+    """셸 한 줄을 (종류, 글자) 목록으로 나눈다. 종류는 word(따옴표를 벗긴 단어), op(연산자), fd(`2>`의 2)다.
+    단어 처음의 #부터는 주석이라 버린다. `${#v}`, `a#b`의 #은 단어 중간이라 글자다. 따옴표가 줄 안에서 닫히지 않으면 None."""
+    out, word, in_word, i, n = [], [], False, 0, len(line)
+    while i < n:
+        c = line[i]
+        op = next((o for o in SH_OPS if line.startswith(o, i)), None)
+        if c in " \t" or op:
+            if in_word:
+                w = "".join(word)
+                out.append(("fd" if op and op[0] in "<>" and w.isdigit() else "word", w))
+            word, in_word = [], False
+            if op:
+                out.append(("op", op))
+                i += len(op)
+            else:
+                i += 1
+            continue
+        if c == "#" and not in_word:
+            break
+        in_word = True
+        if c == "\\":
+            word.append(line[i + 1] if i + 1 < n else "")
+            i += 2
+        elif c == "'" or line.startswith("$'", i):
+            ansi = c == "$"
+            j, buf = i + (2 if ansi else 1), []
+            while j < n and line[j] != "'":
+                if ansi and line[j] == "\\" and j + 1 < n:
+                    buf.append(SH_ESC.get(line[j + 1], "\\" + line[j + 1]))
+                    j += 2
+                else:
+                    buf.append(line[j])
+                    j += 1
+            if j >= n:
+                return None
+            word.append("".join(buf))
+            i = j + 1
+        elif c == '"':
+            j, buf = i + 1, []
+            while j < n and line[j] != '"':
+                if line[j] == "\\" and j + 1 < n and line[j + 1] in '"\\$`':
+                    buf.append(line[j + 1])
+                    j += 2
+                else:
+                    buf.append(line[j])
+                    j += 1
+            if j >= n:
+                return None
+            word.append("".join(buf))
+            i = j + 1
+        else:
+            word.append(c)
+            i += 1
+    if in_word:
+        out.append(("word", "".join(word)))
+    return out
+
+
+def _unescape(s):
+    return re.sub(r"\\(.)", lambda m: SH_ESC.get(m.group(1), m.group(0)), s)
+
+
+def _printf(fmt, args):
+    """printf가 출력할 글자. 형식의 %s 같은 자리에 인자를 넣고, 인자가 남으면 형식을 다시 쓴다. 자리가 없으면 인자는 버린다."""
+    args, out = list(args), []
+    while True:
+        used, buf, i = False, [], 0
+        while i < len(fmt):
+            m = re.match(r"%[-+ #0]*\d*(?:\.\d+)?([a-zA-Z%])", fmt[i:]) if fmt[i] == "%" else None
+            if m:
+                buf.append("%" if m.group(1) == "%" else (args.pop(0) if args else ""))
+                used = used or m.group(1) != "%"
+                i += len(m.group(0))
+            elif fmt[i] == "\\" and i + 1 < len(fmt):
+                buf.append(SH_ESC.get(fmt[i + 1], fmt[i:i + 2]))
+                i += 2
+            else:
+                buf.append(fmt[i])
+                i += 1
+        out.append("".join(buf))
+        if not (used and args):
+            return "".join(out)
+
+
+def _appended_outputs(cmd):
+    """명령 하나가 .swiftlint.yml 끝에 덧붙이는 글자. 셸마다 해석이 다를 수 있으면 가능한 글자를 모두 돌려준다."""
+    words, stdout, fd, k = [], None, None, 0
+    while k < len(cmd):
+        kind, v = cmd[k]
+        if kind == "fd":
+            fd = v
+        elif kind == "op":
+            target = cmd[k + 1][1] if k + 1 < len(cmd) and cmd[k + 1][0] == "word" else None
+            if v in SH_STDOUT and (fd in (None, "1") or v.startswith("&")):
+                stdout = (v, target)
+            fd = None
+            k += 2
+            continue
+        else:
+            words.append(v)
+        k += 1
+    while words and words[0] in SH_LEADING:
+        words.pop(0)
+    if not words or not stdout or stdout[0] != ">>" or os.path.basename(stdout[1] or "") != ".swiftlint.yml":
+        return []
+    prog, rest = os.path.basename(words[0]), words[1:]
+    if prog == "printf" and rest:
+        return [_printf(rest[0], rest[1:])]
+    if prog != "echo":
+        return []
+    flags = ""
+    while rest and re.fullmatch(r"-[neE]+", rest[0]):
+        flags += rest.pop(0)[1:]
+    text = " ".join(rest)
+    last = max(flags.rfind("e"), flags.rfind("E"))
+    if last >= 0:
+        return [_unescape(text) if flags[last] == "e" else text]
+    # -e 없이 쓴 \n을 풀지는 셸마다 다르다. 두 경우 모두 연결일 때만 인정한다.
+    return [text, _unescape(text)] if "\\" in text else [text]
+
+
+def appends_child_config(line):
+    """이 셸 줄이 .swiftlint.yml 끝에 맨 위 키 child_config 줄을 덧붙이는지."""
+    toks = sh_words(line)
+    if not toks:
+        return False
+    cmds, cur = [], []
+    for t in toks:
+        if t[0] == "op" and t[1] in SH_SPLIT:
+            cmds.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    cmds.append(cur)
+    for cmd in cmds:
+        outs = _appended_outputs(cmd)
+        if outs and all(any(CHILD_CONFIG.match(o.rstrip()) for o in out.split("\n")) for out in outs):
+            return True
+    return False
 
 
 def lint_linked(rel, text):
     """SwiftLint가 실제로 .swiftlint.crash-rules.yml을 읽는 설정인지. 주석 처리한 줄은 세지 않는다."""
     if os.path.basename(rel) == ".swiftlint.yml":
         return any(CHILD_CONFIG.match(l.rstrip()) for l in text.split("\n"))
-    return any(CONFIG_ARG.search(l) or APPEND_CHILD.search(l) for l in text.split("\n") if not l.lstrip().startswith("#"))
+    return any(CONFIG_ARG.search(l) or appends_child_config(l) for l in text.split("\n") if not l.lstrip().startswith("#"))
 
 
 def read(root, rel):

@@ -385,16 +385,20 @@ def script_comment_lines(path, lines):
                         continue
                     if c == "\\":
                         i += 1
-                elif c == "\\" and (q == '"' or kind == "py" or ruby):
-                    i += 1  # sh의 '…' 안에서는 \가 이스케이프가 아니다. Python과 Ruby는 '…' 안에서도 이스케이프다
+                elif c == "\\" and (q in ('"', "$'") or kind == "py" or ruby):
+                    i += 1  # sh의 '…' 안에서는 \가 이스케이프가 아니다. sh의 $'…'와 Python, Ruby의 '…' 안에서는 이스케이프다
                 elif kind == "yaml" and q == "'" and l.startswith("''", i):
                     i += 1
-                elif c == q:
+                elif c == q[-1]:
                     q = None
                 i += 1
                 continue
             if c == "\\" and kind == "sh":
                 i += 2  # 따옴표 밖의 `It\'s`는 이스케이프한 글자라 문자열을 열지 않는다
+                continue
+            if kind == "sh" and not ruby and l.startswith("$'", i):
+                q = "$'"  # 셸의 ANSI-C 문자열 `$'It\'s'`는 안에서 \가 이스케이프다
+                i += 2
                 continue
             if kind == "py" and (l.startswith('"' * 3, i) or l.startswith("'" * 3, i)):
                 q = l[i:i + 3]
@@ -411,8 +415,11 @@ def script_comment_lines(path, lines):
                 i += len(pm.group(0))
                 continue
             elif (kind == "xcconfig" and l.startswith("//", i)) or (
-                    kind != "xcconfig" and c == "#" and (ruby or i == 0 or l[i - 1] in " \t")):
-                # Ruby는 문자열 밖의 #이면 어디서든 주석이다(`'1.0'# …`). 셸과 YAML은 줄 처음이나 공백 뒤의 #만 주석이다.
+                    kind != "xcconfig" and c == "#" and (ruby or i == 0 or l[i - 1] in " \t"
+                                                         or (kind == "sh" and l[i - 1] in ";&|()<>"))):
+                # Ruby는 문자열 밖의 #이면 어디서든 주석이다(`'1.0'# …`). YAML은 줄 처음이나 공백 뒤의 #만 주석이다.
+                # 셸은 단어 처음의 #이 주석이다. 공백 뒤와 함께 `;`, `&`, `|`, `(`, `)`, `<`, `>` 바로 뒤도 단어 처음이다(`echo ok;# …`).
+                # `${#v}`, `$#`, `16#ff`의 #은 단어 중간이라 주석이 아니다.
                 cut = l[i:]
                 break
             elif kind == "sh" and not ruby and not arith and l.startswith("((", i):
@@ -427,11 +434,13 @@ def script_comment_lines(path, lines):
                 # podspec(Ruby): `<<~`와 `<<-` 뒤에 붙여 쓴 이름은 언제나 heredoc이다(`<<~description`, `<<~"release-notes"`).
                 # 기호 없는 `<<name`은 _ruby_heredoc_here가 자리를 보고 정한다. `<<` 뒤에 공백이 있으면(`list << item`) 언제나 더하기다.
                 # 따옴표로 감싼 이름에는 `-` 같은 글자도 올 수 있다.
-                m = re.match(r"<<([-~]?)(?:(['\"])(.+?)\2|()([A-Za-z_]\w*))", l[i:])
-                if ruby and m and not m.group(1) and not _ruby_heredoc_here(l[:i], local_vars):
-                    m = None
-                if not ruby and m is None:
-                    m = re.match(r"<<(-?)\s+(?:(['\"])(.+?)\2|()([A-Za-z_]\w*))", l[i:])  # 셸은 `<< EOF`처럼 띄어 써도 된다
+                if ruby:
+                    m = re.match(r"<<([-~]?)(?:(['\"])(.+?)\2|()([A-Za-z_]\w*))", l[i:])
+                    if m and not m.group(1) and not _ruby_heredoc_here(l[:i], local_vars):
+                        m = None
+                else:
+                    # 셸의 구분자: `<<EOF`, `<<-EOF`, `<< EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`(백슬래시도 따옴표처럼 본문을 그대로 둔다)
+                    m = re.match(r"<<(-?)[ \t]*\\?(?:(['\"])(.+?)\2|()([A-Za-z_][\w.-]*))", l[i:])
                 if m:
                     pending = (m.group(3) or m.group(5), bool(m.group(1)))
                     i += len(m.group(0))
