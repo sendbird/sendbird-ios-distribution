@@ -9,8 +9,8 @@ SDK_DIRS = (r"SendbirdChat|Sources/SendbirdAuth|SendbirdUIKit|SendbirdSwiftUI|Pa
             # desk-ios와 calls-ios의 SDK 소스 폴더
             # source: https://github.com/sendbird/sendbird-calls-ios/blob/master/SendBirdCalls.podspec (Calls SDK 이름)
             r"|SendBirdDesk|SendBirdCalls"
-            # sendbird-ios-distribution이 소스로 내보내는 Messenger 진입점
+            # sendbird-ios-distribution이 소스로 내보내는 Messenger 진입점과, ai-agent-ios에 있는 그 원본(AIAgentMessenger)
             # source: https://github.com/sendbird/sendbird-ios-distribution/blob/main/Sources/SendbirdAIAgentMessenger/SendbirdAIAgentMessenger.podspec
-            r"|Sources/SendbirdAIAgentMessenger/Sources")
+            r"|Sources/SendbirdAIAgentMessenger/Sources|AIAgentMessenger")
 # 규칙의 "files"에 쓰는 경로 정규식
 SDK = r"^(" + SDK_DIRS + r")/"

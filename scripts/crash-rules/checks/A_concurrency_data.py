@@ -408,11 +408,9 @@ def _check_static_var(path, text, lines, code):
         wrx = re.compile(r"(?<![\w.])(?:Self\.|\w+\.)?" + name + r"\s*\??\s*(\[[^\]]*\]\s*(=|\+=|-=)(?!=)|\.(append|insert|remove\w*|updateValue|formUnion)\s*\(|(=|\+=|-=)(?!=))")
         # 쓰는 위치(열)의 보호 구간을 본다. 한 줄에 쓴 `lock.withLock { x = 1 }`은 보호로 치고,
         # `cache[key] = NSLock()`처럼 우변에 잠금 이름만 있는 쓰기는 보호로 치지 않는다.
-        writes = []
-        for k, l2 in enumerate(code):
-            mw = wrx.search(l2) if k != i else None
-            if mw and not b.protected(k, mw.start()):
-                writes.append(k)
+        # 한 줄에 쓰기가 여럿이면 모두 본다. `lock.withLock { cache[a] = 1 }; cache[b] = 2`의 두 번째 쓰기는 보호 밖이다.
+        writes = [k for k, l2 in enumerate(code)
+                  if k != i and any(not b.protected(k, mw.start()) for mw in wrx.finditer(l2))]
         # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
         # 선언 줄(과 attribute가 있는 윗줄)도 함께 넘긴다. PR이 선언의 보호(@Atomic, nonisolated(unsafe))만 지워도
         # diff 범위가 쓰는 줄의 경고를 버리지 않는다.

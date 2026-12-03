@@ -36,7 +36,7 @@ diff 모드의 범위: 걸린 줄이 바뀐 줄이거나, 걸린 줄을 감싼 �
 억제: 해당 줄이나 바로 윗줄에 `// crash-rule:ignore FIELD-01 이유`를 쓴다. 여러 규칙은 `FIELD-01, TEAR-01 이유`.
 규칙 id는 정확히 같은 것만 끈다. 이유 안의 글자는 규칙 id로 읽지 않는다. 실제 주석만 읽고 문자열 안의 같은 글자는 무시한다.
 """
-import argparse, collections, hashlib, importlib.util, json, os, re, subprocess, sys
+import argparse, collections, hashlib, importlib.util, io, json, os, re, subprocess, sys, tokenize
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # checks/*.py가 sdk_paths.py를 읽는다. -I로 실행하면 스크립트 폴더가 sys.path에 없어 붙인다.
@@ -280,6 +280,19 @@ def run_rule(r, path, text, lines, code):
     return hits
 
 
+def _python_comment_lines(lines):
+    """Python 파일은 표준 tokenize로 주석을 읽는다. `x=1# ...`처럼 공백 없이 붙은 주석도 주석이다.
+    문법 오류로 토큰을 끝까지 읽지 못하면 None을 돌려 아래의 줄 단위 읽기로 넘긴다."""
+    out = [""] * len(lines)
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO("\n".join(lines) + "\n").readline):
+            if tok.type == tokenize.COMMENT and re.match(r"#\s*crash-rule:ignore\b", tok.string):
+                out[tok.start[0] - 1] = tok.string
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    return out
+
+
 def script_comment_lines(path, lines):
     """.swift가 아닌 파일에서 줄마다 억제 주석만 남긴다. 문자열 안의 글자는 주석으로 보지 않는다.
     xcconfig는 //부터, 나머지(yml, sh, py, podspec)는 줄 처음이나 공백 뒤의 #부터 주석이다.
@@ -288,6 +301,10 @@ def script_comment_lines(path, lines):
     여러 줄에 걸친 문자열은 줄을 넘어 이어서 본다. Python의 세 따옴표, sh와 podspec의 따옴표와 heredoc, YAML의 따옴표다.
     YAML 블록 문자열(`key: |`) 안의 억제 주석은 바로 아래 줄이 같은 블록일 때만 인정한다.
     workflow의 `run: |` 안 셸 주석은 같은 블록의 명령을 끄지만, 블록 밖의 다음 키는 끄지 못한다."""
+    if path.endswith(".py"):
+        py = _python_comment_lines(lines)
+        if py is not None:
+            return py
     if path.endswith(".xcconfig"):
         kind = "xcconfig"
     elif path.endswith(".py"):
@@ -315,7 +332,7 @@ def script_comment_lines(path, lines):
             else:
                 block = None
         in_block = block_of[n] is not None
-        i, cut, pending = 0, "", None
+        i, cut, pending, arith = 0, "", None, 0
         while i < len(l):
             c = l[i]
             if q:
@@ -326,13 +343,16 @@ def script_comment_lines(path, lines):
                         continue
                     if c == "\\":
                         i += 1
-                elif c == "\\" and q == '"':
-                    i += 1
+                elif c == "\\" and (q == '"' or kind == "py" or ruby):
+                    i += 1  # sh의 '…' 안에서는 \가 이스케이프가 아니다. Python과 Ruby는 '…' 안에서도 이스케이프다
                 elif kind == "yaml" and q == "'" and l.startswith("''", i):
                     i += 1
                 elif c == q:
                     q = None
                 i += 1
+                continue
+            if c == "\\" and kind == "sh":
+                i += 2  # 따옴표 밖의 `It\'s`는 이스케이프한 글자라 문자열을 열지 않는다
                 continue
             if kind == "py" and (l.startswith('"' * 3, i) or l.startswith("'" * 3, i)):
                 q = l[i:i + 3]
@@ -344,9 +364,23 @@ def script_comment_lines(path, lines):
             elif (kind == "xcconfig" and l.startswith("//", i)) or (kind != "xcconfig" and c == "#" and (i == 0 or l[i - 1] in " \t")):
                 cut = l[i:]
                 break
-            elif kind == "sh" and pending is None and l.startswith("<<", i) and (i == 0 or l[i - 1] != "<"):
-                # podspec(Ruby)은 `<<~EOS`처럼 붙여 쓴 대문자 이름만 heredoc이다. `list << item`은 배열에 더하기다.
-                m = re.match(r"<<([-~]?)(['\"]?)([A-Z_][A-Z0-9_]*)\2" if ruby else r"<<([-~]?)\s*(['\"]?)([A-Za-z_]\w*)\2", l[i:])
+            elif kind == "sh" and not ruby and l.startswith("((", i):
+                arith += 1  # 셸 산술식 `$((1 << bits))`, `(( a <<= 1 ))` 안의 <<는 비트 이동이다
+                i += 2
+                continue
+            elif arith and l.startswith("))", i):
+                arith -= 1
+                i += 2
+                continue
+            elif kind == "sh" and not arith and pending is None and l.startswith("<<", i) and (i == 0 or l[i - 1] != "<"):
+                # podspec(Ruby): `<<~`와 `<<-` 뒤에 붙여 쓴 이름은 소문자든 따옴표든 heredoc이다(`<<~description`).
+                # 기호 없는 `<<`는 붙여 쓴 대문자 이름이나 따옴표 이름만 heredoc으로 본다. `list << item`은 배열에 더하기다.
+                if ruby:
+                    m = (re.match(r"<<([-~])(['\"]?)([A-Za-z_]\w*)\2", l[i:])
+                         or re.match(r"<<()(['\"])([A-Za-z_]\w*)\2", l[i:])
+                         or re.match(r"<<()()([A-Z_][A-Z0-9_]*)\b", l[i:]))
+                else:
+                    m = re.match(r"<<([-~]?)\s*(['\"]?)([A-Za-z_]\w*)\2", l[i:])
                 if m:
                     pending = (m.group(3), bool(m.group(1)))
                     i += len(m.group(0))
