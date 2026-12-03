@@ -94,6 +94,7 @@ def load_rules():
 
 
 RAW_OPEN = re.compile(r'(#*)("""|")')
+REGEX_OPEN = re.compile(r"(#+)/([ \t]*(?=\n))?")
 
 
 def strip_comments(lines):
@@ -101,7 +102,8 @@ def strip_comments(lines):
 
     문자열 보간 \\( ) 안의 코드는 남긴다. 여러 줄 문자열(\"\"\")과 중첩 블록 주석을 처리한다.
     raw string(#"..."#, ##"..."##, #\"\"\"...\"\"\"#)은 #의 개수로 끝을 찾는다. 그 안에서는 \\#( )만 보간이고,
-    \\( )나 따옴표 하나는 글자다.
+    \\( )나 따옴표 하나는 글자다. 확장 정규식 리터럴(#/.../#, ##/.../##, 여러 줄 #/ … /#) 안의 글자도 지운다.
+    `/.../`처럼 #이 없는 정규식은 나눗셈과 구분하지 않고 코드로 읽는다.
     """
     return _lex(lines)[0]
 
@@ -116,7 +118,8 @@ def _lex(lines):
     """(code, comments). code는 strip_comments, comments는 comment_lines의 결과다."""
     text = "\n".join(lines)
     out, cm, i, n = [], [], 0, len(text)
-    stack = [["code", 0]]          # ["code", 괄호 깊이(, 보간 표시)] 또는 ["str", 세 따옴표 여부, # 개수]
+    # ["code", 괄호 깊이(, 보간 표시)], ["str", 세 따옴표 여부, # 개수], ["re", 여러 줄 여부, # 개수]
+    stack = [["code", 0]]
     block = 0
 
     def put(code_part, comment_part=None):
@@ -126,8 +129,8 @@ def _lex(lines):
     while i < n:
         c, top = text[i], stack[-1]
         if c == "\n":
-            if top[0] == "str" and not top[1]:
-                stack.pop()       # 닫히지 않은 한 줄 문자열은 줄 끝에서 끝낸다
+            if top[0] in ("str", "re") and not top[1]:
+                stack.pop()       # 닫히지 않은 한 줄 문자열과 정규식은 줄 끝에서 끝낸다
             put(c, c); i += 1; continue
         if block:
             if text.startswith("*/", i):
@@ -135,6 +138,14 @@ def _lex(lines):
             if text.startswith("/*", i):
                 block += 1; put("  ", "/*"); i += 2; continue
             put(" ", c); i += 1; continue
+        if top[0] == "re":
+            # 정규식 리터럴 안: `\`는 다음 글자와 함께 글자다. `/`와 여는 쪽과 같은 개수의 `#`로 끝난다.
+            end = "/" + "#" * top[2]
+            if c == "\\" and i + 1 < n and text[i + 1] != "\n":
+                put("  "); i += 2; continue
+            if text.startswith(end, i):
+                stack.pop(); put(" " * len(end)); i += len(end); continue
+            put(" "); i += 1; continue
         if top[0] == "str":
             esc = "\\" + "#" * top[2]
             if text.startswith(esc + "(", i):
@@ -145,6 +156,12 @@ def _lex(lines):
             if text.startswith(end, i):
                 stack.pop(); put(end.replace("#", " ")); i += len(end); continue
             put(" "); i += 1; continue
+        m = REGEX_OPEN.match(text, i) if c == "#" else None
+        if m:
+            # 확장 정규식 리터럴 `#/…/#`, `##/…/##`. 안의 `/*`나 `//`, 따옴표는 주석이나 문자열이 아니다
+            # (ai-agent-ios #1077 Codex 리뷰). `#/` 뒤가 줄 끝이면 여러 줄 정규식이다.
+            h = len(m.group(1))
+            stack.append(["re", m.group(2) is not None, h]); put(" " * (h + 1)); i += h + 1; continue
         if text.startswith("//", i):
             j = text.find("\n", i)
             j = n if j < 0 else j

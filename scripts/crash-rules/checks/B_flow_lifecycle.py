@@ -142,6 +142,51 @@ def _first_run(code, name, ej, ec, e, stored):
     return None
 
 
+def _close_of(code, j, ci, e):
+    """code[j][ci]의 `{`와 짝이 맞는 `}`의 (줄, 열). e줄까지 못 찾으면 None."""
+    depth = 0
+    for jj in range(j, min(len(code), e + 1)):
+        for k in range(ci if jj == j else 0, len(code[jj])):
+            c = code[jj][k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return jj, k
+    return None
+
+
+def _open_before(code, j, c, b):
+    """(j, c) 앞에서 아직 닫히지 않은 가장 안쪽 `{`의 (줄, 열). b줄까지 거슬러 올라가 못 찾으면 None."""
+    depth = 0
+    for jj in range(j, b - 1, -1):
+        line = code[jj]
+        for k in range((c if jj == j else len(line)) - 1, -1, -1):
+            if line[k] == "}":
+                depth += 1
+            elif line[k] == "{":
+                if depth == 0:
+                    return jj, k
+                depth -= 1
+    return None
+
+
+def _defer_runs(code, b, e):
+    """b~e 줄의 `defer { }` 본문과 그 본문이 실제로 도는 자리의 목록 [((여는 줄, 열), (닫는 줄, 열), (도는 줄, 열))].
+    defer 본문은 defer를 둔 블록이 끝날 때 돈다. 그 블록의 `}`가 도는 자리다 (ai-agent-ios #1077 Codex 리뷰)."""
+    out = []
+    for j in range(b, e + 1):
+        for m in re.finditer(r"\bdefer\s*\{", code[j]):
+            ci = m.end() - 1
+            body = _close_of(code, j, ci, e)
+            scope = _open_before(code, j, m.start(), b)
+            end = _close_of(code, scope[0], scope[1], e) if scope else None
+            if body and end:
+                out.append(((j, ci), body, end))
+    return out
+
+
 # DispatchGroup 에서 enter 보다 먼저 나오는 leave (조기 종료 분기에서 enter 없이 leave)
 def _check_leave_before_enter(path, text, lines, code):
     for name, s, b, e in _functions(code):
@@ -151,6 +196,7 @@ def _check_leave_before_enter(path, text, lines, code):
             for m in re.finditer(r"([\w.]*\w)\.enter\(\)", code[j]):
                 first_enter.setdefault(_qname(m.group(1)), (j, m.start()))
         stored = _stored_closures(code, b, e)
+        defers = _defer_runs(code, b, e)
         for j in body:
             for m in re.finditer(r"([\w.]*\w)\.leave\(\)", code[j]):
                 g = _qname(m.group(1))
@@ -158,7 +204,10 @@ def _check_leave_before_enter(path, text, lines, code):
                     continue
                 owner = [x for x in stored if _inside([x], j, m.start())]
                 if not owner:
-                    if j < first_enter[g][0]:
+                    # defer 안의 leave는 defer를 둔 블록이 끝날 때 돈다. defer 안에 defer가 있으면 바깥 defer가 도는 자리가 가장 늦다.
+                    runs = [r for o, c, r in defers if o < (j, m.start()) < c]
+                    at = max(runs) if runs else (j, m.start())
+                    if (at < first_enter[g]) if runs else (j < first_enter[g][0]):
                         yield j + 1, f"{g}.leave()가 {g}.enter()보다 먼저 나옴. enter 없이 leave하면 dispatch_group_leave 불균형으로 종료"
                     continue
                 # 만들어 두고 나중에 실행하는 클로저 안: 선언 위치가 아니라 처음 부르거나 넘기는 자리가 실행 순서다
