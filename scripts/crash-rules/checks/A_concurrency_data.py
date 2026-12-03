@@ -54,8 +54,17 @@ class Blocks:
                     head = line[:c]
                     if not head.strip():
                         head = prev
-                    elif re.search(r"[:,&]\s*$", prev) and TYPE_OPEN.search(prev) and not re.search(r"[{}]", prev):
-                        head = prev + " " + head  # `extension A:` 다음 줄의 `B {`는 윗줄 선언의 본문이다
+                    elif re.search(r"[:,&]\s*$", prev) and not re.search(r"[{}]", prev):
+                        # `extension A:` 다음 줄의 `B {`는 윗줄 선언의 본문이다. 채택 목록을 `P1,` `P2 {`처럼 여러 줄로
+                        # 나누면 `:`, `,`, `&`로 끝나는 윗줄을 선언 첫 줄까지 거슬러 읽는다 (uikit-ios #1535 Damon 리뷰).
+                        parts, k = [], i - 1
+                        while k >= 0 and i - k <= 10 and re.search(r"[:,&]\s*$", code[k]) and not re.search(r"[{}]", code[k]):
+                            parts.insert(0, code[k])
+                            if TYPE_OPEN.search(code[k]):
+                                break
+                            k -= 1
+                        if parts and TYPE_OPEN.search(parts[0]):
+                            head = " ".join(parts) + " " + head
                     # 여러 줄에 걸친 func, init 선언은 닫는 괄호 줄에서 { 가 열린다. 선언 첫 줄을 찾아 본다.
                     if re.match(r"^\s*\)\s*((async|throws|rethrows)\s*)*(->[^{]*|where[^{]*)?$", head):
                         for k in range(i - 1, max(-1, i - 40), -1):

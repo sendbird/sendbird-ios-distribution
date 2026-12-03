@@ -169,14 +169,8 @@ def _decls(code):
     return out
 
 
-def _fits(decl, code, j, name):
-    """j번째 줄의 name(...) 호출이 decl의 인자 이름표와 맞는지. 호출을 다 읽지 못하면 맞는 것으로 본다."""
-    # 한 줄에 `run(1); run()`처럼 호출이 여럿이면 하나라도 맞으면 잇는다 (desk-ios #107 Damon 리뷰).
-    return any(_fits_at(decl, code, j, m.end() - 1)
-               for m in re.finditer(r"(\bself\??\.|(^|[^\.\w]))" + re.escape(name) + r"\(", code[j]))
-
-
 def _fits_at(decl, code, j, col):
+    """j번째 줄 col열의 `(`로 시작하는 호출이 decl의 인자 이름표와 맞는지. 호출을 다 읽지 못하면 맞는 것으로 본다."""
     text, after = _paren_text(code, j, col, limit=1)
     if text is None or after.lstrip().startswith("{"):
         return True  # 여러 줄 호출이나 뒤따르는 클로저 인자
@@ -202,13 +196,17 @@ def _calls_to(code, caller, callee, decls, a=None):
         if callee["owner"] is not None or any(d["owner"] == caller["owner"] and d["name"] == name for d in decls):
             return []
     out = []
+    rx = re.compile(r"(\bself\??\.|(^|[^\.\w]))" + re.escape(name) + r"\(")
     for j in _calls(code, caller["s"] + 1 if a is None else a, caller["e"], name):
-        # 매개변수 이름과 같은 맨이름 호출은 콜백이다. `self.start()`처럼 self를 붙이면 메서드다
-        # (auth-ios #234, ai-agent-ios #1077 Damon 리뷰).
-        if name in caller["locals"] and not re.search(r"\bself\??\." + re.escape(name) + r"\(", code[j]):
-            continue
-        if _fits(callee, code, j, name):
-            out.append(j)
+        # 한 줄에 호출이 여럿이면 호출마다 따로 본다 (desk-ios #107, uikit-ios #1535 Damon 리뷰).
+        for m in rx.finditer(code[j]):
+            # 매개변수 이름과 같은 맨이름 호출은 콜백이다. `self.start()`처럼 self를 붙이면 메서드다
+            # (auth-ios #234, ai-agent-ios #1077 Damon 리뷰).
+            if name in caller["locals"] and not m.group(1).startswith("self"):
+                continue
+            if _fits_at(callee, code, j, m.end() - 1):
+                out.append(j)
+                break
     return out
 
 

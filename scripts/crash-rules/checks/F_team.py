@@ -45,6 +45,24 @@ def _owner(spans, j):
     return max(inside)[1] if inside else None
 
 
+def _head(code, s0, limit=10):
+    """s0줄에서 시작한 타입 선언의 머리. `enum Flag:` 다음 줄에 `UInt {`를 써도 `{`까지 이어 읽는다
+    (uikit-ios #1535, ai-agent-ios #1077 Damon 리뷰)."""
+    parts = []
+    for j in range(s0, min(len(code), s0 + limit)):
+        parts.append(code[j].split("{")[0])
+        if "{" in code[j]:
+            break
+    return " ".join(parts) + "{"
+
+
+def _joined(code, j):
+    """j줄이 `let rawValue:`처럼 `:`, `=`로 끝나면 다음 줄을 이어 붙인다."""
+    if re.search(r"[:=]\s*$", code[j]) and j + 1 < len(code):
+        return code[j] + " " + code[j + 1]
+    return code[j]
+
+
 def _uint_raw_hash(path, text, lines, code):
     # rawValue가 UInt인 타입에서만 Int(rawValue)가 종료된다. Int rawValue면 그대로 안전하다.
     # 파일 전체가 아니라 hash를 가진 타입(같은 파일의 extension 포함)의 rawValue 타입으로 판단한다 (ai-agent-ios #1077 Codex 리뷰).
@@ -58,8 +76,8 @@ def _uint_raw_hash(path, text, lines, code):
         if q is None:
             continue
         own = [(s0, e0) for s0, e0, n in spans if n == q]
-        uint = any(re.search(r"(?::|,)\s*UInt\s*(?:,|\{|$)", code[s0].split("{")[0] + "{") for s0, _ in own) or any(
-            _UINT_RAW.search(code[j]) and _owner(spans, j) == q for s0, e0 in own for j in range(s0, e0 + 1))
+        uint = any(re.search(r"(?::|,)\s*UInt\s*(?:,|\{|$)", _head(code, s0)) for s0, _ in own) or any(
+            _UINT_RAW.search(_joined(code, j)) and _owner(spans, j) == q for s0, e0 in own for j in range(s0, e0 + 1))
         if uint:
             yield i + 1, "UInt rawValue를 Int(rawValue)로 바꿈. UInt.max에서 종료"
 
@@ -70,6 +88,10 @@ def _replace_then_old_range(path, text, lines, code):
         m = re.search(r"\breplaceCharacters\(\s*in:\s*(\w+)\.range\b", l)
         if not m: continue
         for j in range(i + 1, min(i + 4, len(code))):
+            # 같은 이름을 다시 바인딩하거나 대입하면 지금 문자열에서 다시 찾은 범위다 (ai-agent-ios #1077 Codex, Damon 리뷰).
+            if re.search(r"(?:\b(?:let|var)\s+|(?<![\w.])(?=\w+\s*=[^=]))" + re.escape(m.group(1)) + r"\b\s*(?::[^=]*)?=(?!=)",
+                         code[j]):
+                break
             if re.search(r"\.(addAttribute|addAttributes|setAttributes)\(.*range:\s*" + re.escape(m.group(1)) + r"\.range\b", code[j]):
                 yield j + 1, "치환 전 match.range로 속성을 붙임. 치환 뒤 문자열이 짧아지면 NSRangeException"
 

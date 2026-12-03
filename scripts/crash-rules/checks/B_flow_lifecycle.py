@@ -87,12 +87,22 @@ def _qname(expr):
 
 def _stored_closures(code, b, e):
     """b~e 줄에서 만들어 두고 나중에 실행하는 클로저 본문의 (이름, '{' 줄, 열, '}' 줄, 열) 목록.
-    `let work = DispatchWorkItem { }`과 `let x = { }`처럼 대입한 클로저다. 바로 부르는 `{ }()`, `{ }.perform()`과
+    `let work = DispatchWorkItem { }`과 `let x = { }`처럼 대입한 클로저와 지역 함수 `func finish() { }`다.
+    바로 부르는 `{ }()`, `{ }.perform()`과
     인자로 바로 넘긴 `DispatchWorkItem { }`은 그 자리에서 실행하거나 제출하므로 뺀다. 이름을 못 찾으면 이름은 None이다."""
     out = []
-    rx = re.compile(r"\bDispatchWorkItem\b[^{\n]*\{|(?<![=!<>])=\s*\{")
+    rx = re.compile(r"\bDispatchWorkItem\b[^{\n]*\{|(?<![=!<>])=\s*\{|\bfunc\s+\w+\b[^{\n]*\{")
     for j in range(b, e + 1):
         for m in rx.finditer(code[j]):
+            if m.group(0).startswith("func"):
+                # 지역 함수 본문은 부르는 자리에서 돈다 (ai-agent-ios #1078 Codex 리뷰). b줄은 바깥 함수 자신의 선언일 수 있다.
+                if j == b and re.match(r"\s*(?:[\w@()]+\s+)*func\b", code[j]) and code[j].count("{") == 1:
+                    continue
+                ci = m.end() - 1
+                body = _close_of(code, j, ci, e)
+                if body:
+                    out.append((re.match(r"func\s+(\w+)", m.group(0)).group(1), j, ci, body[0], body[1]))
+                continue
             ci = m.end() - 1
             # 여는 `{`부터 줄을 넘어 깊이를 세어 짝이 맞는 `}`의 (줄, 열)을 찾는다. 마지막 줄만 0부터 다시 세면
             # 안쪽 블록의 `}`를 클로저의 끝으로 잘못 본다 (uikit-ios #1535 Kai 리뷰).
@@ -215,7 +225,7 @@ def _is_closure_brace(code, j, k):
 def _exits_scope(code, j, k, scope, kw="return", labeled=False):
     """(j, k)의 return, throw, break, continue가 scope 블록을 빠져나가는지. 사이에 클로저가 있으면 클로저만 끝낸다.
     이름표 없는 break와 continue는 사이에 있는 안쪽 반복문까지만 끝내고, break는 사이의 switch까지만 끝낸다
-    (desk-ios #107 Damon 리뷰)."""
+    (desk-ios #107 Damon 리뷰). catch가 붙은 do 안의 throw는 그 catch에서 끝난다 (ai-agent-ios #1077 Damon 리뷰)."""
     at = (j, k)
     while True:
         o = _open_before(code, at[0], at[1], scope[0])
@@ -223,10 +233,16 @@ def _exits_scope(code, j, k, scope, kw="return", labeled=False):
             return True
         if _is_closure_brace(code, *o):
             return False
+        head = code[o[0]][:o[1]]
+        if not head.strip() and o[0] > 0:
+            head = code[o[0] - 1]
+        # catch가 붙은 do 블록 안의 throw는 그 catch로 가서 블록을 빠져나가지 않는다 (ai-agent-ios #1077 Damon 리뷰).
+        if kw == "throw" and re.search(r"(?:^|[\s}])do\s*$", head):
+            c = _close_of(code, o[0], o[1], len(code) - 1)
+            nxt = (code[c[0]][c[1] + 1:] + " " + (code[c[0] + 1] if c and c[0] + 1 < len(code) else "")) if c else ""
+            if re.match(r"\s*catch\b", nxt):
+                return False
         if kw in ("break", "continue") and not labeled:
-            head = code[o[0]][:o[1]]
-            if not head.strip() and o[0] > 0:
-                head = code[o[0] - 1]
             if re.search(r"(?:^|[\s}])(?:for|while|repeat)\b[^{}]*$", head):
                 return False
             if kw == "break" and re.search(r"(?:^|[\s}])switch\b[^{}]*$", head):

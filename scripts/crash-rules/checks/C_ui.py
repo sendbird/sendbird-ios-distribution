@@ -248,12 +248,14 @@ def _brace_head(code, j, k):
     문장 안에서 짝이 맞는 `{ … }`(guard 조건의 `first(where: { … })` 같은 클로저)는 문장의 끝으로 보지 않는다
     (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078, desk-ios #107 Damon 리뷰)."""
     parts = [code[j][:k]]
-    for n in range(j - 1, max(-1, j - 12), -1):
+    for n in range(j - 1, max(-1, j - 200), -1):
         # `}) else {`처럼 짝 없는 `}`가 남아 있으면 그 `{`가 있는 윗줄까지 붙인다. 조건 안의 여러 줄 클로저다
-        # (uikit-ios #1535 Damon 리뷰).
+        # (uikit-ios #1535 Damon 리뷰). 클로저가 길어도 짝을 찾을 때까지 읽는다 (ai-agent-ios #1077 Damon 리뷰).
         if _unmatched_close("\n".join(parts)):
             parts.insert(0, code[n])
             continue
+        if j - n >= 12:
+            break
         if re.search(r"[{};]", parts[0]):
             break
         prev = code[n].rstrip()
