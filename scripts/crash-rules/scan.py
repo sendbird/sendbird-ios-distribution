@@ -340,7 +340,10 @@ def _ruby_heredoc_here(before, local_vars):
 
 
 # YAML 값이 시작하는 자리: 줄 처음, `- ` 뒤, `key: ` 바로 뒤, 흐름 표기 `[`, `{`, `,` 바로 뒤. 앞에 글자가 더 있으면 값의 중간이다.
-YAML_VALUE_START = re.compile(r"\s*(?:-\s+)*(?:[^'\"#\s][^'\"#]*?:\s+(?:-\s+)*)?(?:!\S*\s+)?|.*[\[{,]\s*")
+# YAML 값이 시작하는 자리. 키는 따옴표 없는 키와 따옴표 키(`"description":`, `'name':`) 모두 받고, 값 앞의 태그(`!!str`)와
+# 앵커(`&a`)를 건너뛴다 (desk-ios #107 Damon 리뷰).
+YAML_VALUE_START = re.compile(r"\s*(?:-\s+)*(?:(?:[^'\"#\s][^'\"#]*?|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^']|'')*')\s*:\s+(?:-\s+)*)?"
+                              r"(?:[!&]\S*\s+)*|.*[\[{,]\s*")
 
 
 def script_comment_lines(path, lines):

@@ -1,7 +1,7 @@
 {
  "source": "sendbird/ios-toolbox",
  "path": "CrashRules",
- "commit": "ffa43f74befa687c42b1e114c006dff50a97cf3e",
+ "commit": "8245fdf63b50e43ad72d9deb9de6577ba5f4e8c6",
  "base": "origin/main",
  "files": {
   ".github/workflows/crash-rules.yml": "b20df17f0d239f6cb2fd93366ee9a4e1bcf9016c4e5561badbddb595a91935ac",
@@ -18,7 +18,7 @@
   "scripts/crash-rules/checks/G_recheck_c.py": "1d07f107210d9dd3468c474da40f3315d60371b0a9ef51286f698996ea6ba60b",
   "scripts/crash-rules/checks/H_opsmap.py": "762e8d5841da1e93ed991bfcb7b7e264d295fb1a1f484177326ab7444fdae92d",
   "scripts/crash-rules/hook.py": "54aa4b943f9be2d1de8961a67ccfccf08ab0186ac75a1709e48b10d59d1d3fa9",
-  "scripts/crash-rules/scan.py": "53c2bfd1d4f697e5e6bf101320056b2465995bcd66786217132544480265bed9",
+  "scripts/crash-rules/scan.py": "5ebaa33a78c1f76627e2879880d8016297bf8a32f06c3ccc1afe1761549bb405",
   "scripts/crash-rules/sdk_paths.py": "2ae616cc189b68d86d55e009dcb8f79d7904dc6cea6f84dd3827adbd4f12d067",
   "scripts/crash-rules/verify.py": "53ae5a2bfcbd30a35ecafa12fbdf1c082a547f63ddfbbd58cc52a7daec1efe1d",
   "team-claude/crash-review-agent.md": "cc9433f86c1eac2f1bf42a62fe0a3923327a844540cefae36761fee835c57025",
