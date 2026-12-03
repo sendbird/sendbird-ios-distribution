@@ -129,17 +129,39 @@ def _inside(spans, j, c):
     return any((sj < j or (sj == j and sc < c)) and (j < ej or (j == ej and c < ec)) for _, sj, sc, ej, ec in spans)
 
 
-def _first_run(code, name, ej, ec, e, stored):
-    """저장한 클로저 name을 처음 부르거나 넘기는 (줄, 열). 다른 저장 클로저 안에서 쓴 것은 나중에 돌므로 뺀다."""
+def _first_run(code, name, ej, ec, e, stored, seen=frozenset()):
+    """저장한 클로저 name이 처음 도는 (줄, 열). (ej, ec) 뒤의 쓰임 가운데 가장 이른 실행 자리다.
+    - 부르거나 넘기는 자리는 그 자리에서 돈다.
+    - `let saved = name`처럼 다른 이름에 복사만 한 것은 실행이 아니다. 복사본이 처음 도는 자리를 따른다.
+    - `prepare(completion: nil)`처럼 `(`나 `,` 바로 뒤의 `name:`은 인자 이름표다.
+    - 다른 저장 클로저 안에서 쓴 것은 그 클로저가 처음 도는 자리에서 돈다.
+    (auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078 Damon 리뷰)"""
+    seen = seen | {name}
     rx = re.compile(r"(?<![\w.])(?:self\.)?" + re.escape(name) + r"\b(?!\s*=[^=])")
+    best = None
     for j in range(ej, e + 1):
         for m in rx.finditer(code[j]):
             if j == ej and m.start() <= ec:
                 continue
-            if _inside(stored, j, m.start()):
+            before, after = code[j][:m.start()], code[j][m.end():]
+            if re.match(r"\s*:", after) and re.search(r"[(,]\s*$", before):
                 continue
-            return j, m.start()
-    return None
+            outer = [x for x in stored if _inside([x], j, m.start())]
+            if outer:
+                x = outer[-1]
+                if x[0] is None or x[0] in seen:
+                    continue
+                at = _first_run(code, x[0], x[3], x[4], e, [y for y in stored if y is not x], seen)
+            else:
+                cp = re.match(r"\s*(?:(?:let|var)\s+)?([\w.]*\w)\s*(?::[^=]*)?=\s*$", before)
+                if cp and re.match(r"\s*(?:;|$)", after):
+                    alias = _qname(cp.group(1))
+                    at = None if alias in seen else _first_run(code, alias, j, m.end(), e, stored, seen)
+                else:
+                    at = (j, m.start())
+            if at and (best is None or at < best):
+                best = at
+    return best
 
 
 def _close_of(code, j, ci, e):
@@ -172,9 +194,35 @@ def _open_before(code, j, c, b):
     return None
 
 
+_CONTROL_BRACE = re.compile(r"(?:^|[\s}(])(?:if|else|guard|for|while|repeat|do|switch|catch|defer)\b[^{}]*$")
+
+
+def _is_closure_brace(code, j, k):
+    """code[j][k]의 `{`가 클로저를 여는지. 제어문(if, guard, for, do 등)의 블록이 아니면 클로저로 본다.
+    `{`만 있는 줄은 윗줄을 머리로 읽는다."""
+    head = code[j][:k]
+    if not head.strip() and j > 0:
+        head = code[j - 1]
+    return not _CONTROL_BRACE.search(head)
+
+
+def _exits_scope(code, j, k, scope):
+    """(j, k)의 return이나 throw가 scope 블록을 빠져나가는지. 사이에 클로저가 있으면 클로저만 끝낸다."""
+    at = (j, k)
+    while True:
+        o = _open_before(code, at[0], at[1], scope[0])
+        if o is None or o == scope:
+            return True
+        if _is_closure_brace(code, *o):
+            return False
+        at = o
+
+
 def _defer_runs(code, b, e):
     """b~e 줄의 `defer { }` 본문과 그 본문이 실제로 도는 자리의 목록 [((여는 줄, 열), (닫는 줄, 열), (도는 줄, 열))].
-    defer 본문은 defer를 둔 블록이 끝날 때 돈다. 그 블록의 `}`가 도는 자리다 (ai-agent-ios #1077 Codex 리뷰)."""
+    defer 본문은 defer를 둔 블록이 끝날 때 돈다. 그 블록의 `}`가 도는 자리다 (ai-agent-ios #1077 Codex 리뷰).
+    그 전에 return이나 throw로 블록을 빠져나가면 그 자리에서 돈다. 클로저 안의 return은 블록을 끝내지 않는다
+    (ai-agent-ios #1077 Damon 리뷰)."""
     out = []
     for j in range(b, e + 1):
         for m in re.finditer(r"\bdefer\s*\{", code[j]):
@@ -182,8 +230,17 @@ def _defer_runs(code, b, e):
             body = _close_of(code, j, ci, e)
             scope = _open_before(code, j, m.start(), b)
             end = _close_of(code, scope[0], scope[1], e) if scope else None
-            if body and end:
-                out.append(((j, ci), body, end))
+            if not (body and end):
+                continue
+            run = end
+            for jj in range(body[0], end[0] + 1):
+                for x in re.finditer(r"\b(?:return|throw)\b", code[jj]):
+                    if (jj, x.start()) > body and (jj, x.start()) < run and _exits_scope(code, jj, x.start(), scope):
+                        run = (jj, x.start())
+                        break
+                if run != end:
+                    break
+            out.append(((j, ci), body, run))
     return out
 
 

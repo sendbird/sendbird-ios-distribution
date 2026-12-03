@@ -7,12 +7,60 @@ SKIP = (r"(^|/)(Tests?|UnitTests|IntegrationTests|.*Tests|Pods|Carthage|\.build|
         r"|fastlane|vendor|ThirdParty|SwiftProtobuf|ProtobufSupport|ProtoBuf/Source)/|\.pb\.swift$|TestHelper")
 
 
+_TYPE_HEAD = re.compile(r"\b(class|struct|enum|extension|actor)\s+([\w.]+)")
+_UINT_RAW = re.compile(r"\brawValue\s*:\s*UInt\b|RawValue\s*=\s*UInt\b|init\(rawValue:\s*UInt\)")
+
+
+def _type_spans(code):
+    """타입 본문 [(시작 줄, 끝 줄, 타입 경로)]. 중첩 타입은 전체 경로로 쓰고 extension은 늘리는 타입의 경로로 본다."""
+    raw = []
+    for i, l in enumerate(code):
+        m = _TYPE_HEAD.search(l)
+        if not m or m.group(2) in ("var", "func", "let"):
+            continue
+        depth, opened, e = 0, False, None
+        for j in range(i, len(code)):
+            depth += code[j].count("{") - code[j].count("}")
+            opened = opened or "{" in code[j]
+            if opened and depth <= 0:
+                e = j
+                break
+        if e is not None:
+            raw.append((i, e, m.group(1), m.group(2)))
+    spans = []
+    for i, e, kind, name in raw:
+        if kind != "extension":
+            outer = max(((s0, q) for s0, e0, q in spans if s0 < i <= e0), default=None)
+            spans.append((i, e, f"{outer[1]}.{name}" if outer else name))
+    names = {q for _, _, q in spans}
+    for i, e, kind, name in raw:
+        if kind == "extension":
+            parts = name.split(".")
+            spans.append((i, e, next((".".join(parts[n:]) for n in range(len(parts)) if ".".join(parts[n:]) in names), name)))
+    return spans
+
+
+def _owner(spans, j):
+    inside = [(s0, q) for s0, e0, q in spans if s0 <= j <= e0]
+    return max(inside)[1] if inside else None
+
+
 def _uint_raw_hash(path, text, lines, code):
     # rawValue가 UInt인 타입에서만 Int(rawValue)가 종료된다. Int rawValue면 그대로 안전하다.
-    if not re.search(r"\brawValue\s*:\s*UInt\b|RawValue\s*=\s*UInt\b|:\s*UInt\s*\{|init\(rawValue:\s*UInt\)", text):
+    # 파일 전체가 아니라 hash를 가진 타입(같은 파일의 extension 포함)의 rawValue 타입으로 판단한다 (ai-agent-ios #1077 Codex 리뷰).
+    if not re.search(r"\bUInt\b", text):
         return
+    spans = _type_spans(code)
     for i, l in enumerate(code):
-        if re.search(r"\bvar\s+hash\s*:\s*Int\s*\{\s*(return\s+)?Int\(\s*(self\.)?rawValue\s*\)", l):
+        if not re.search(r"\bvar\s+hash\s*:\s*Int\s*\{\s*(return\s+)?Int\(\s*(self\.)?rawValue\s*\)", l):
+            continue
+        q = _owner(spans, i)
+        if q is None:
+            continue
+        own = [(s0, e0) for s0, e0, n in spans if n == q]
+        uint = any(re.search(r"(?::|,)\s*UInt\s*(?:,|\{|$)", code[s0].split("{")[0] + "{") for s0, _ in own) or any(
+            _UINT_RAW.search(code[j]) and _owner(spans, j) == q for s0, e0 in own for j in range(s0, e0 + 1))
+        if uint:
             yield i + 1, "UInt rawValue를 Int(rawValue)로 바꿈. UInt.max에서 종료"
 
 
@@ -40,7 +88,23 @@ def _constraint_in_layout(path, text, lines, code):
 
 
 # NUM-02: 64비트 정수의 최댓값을 Double로 바꾼 상한. `.nextDown`으로 한 칸 내린 것은 뺀다.
-_DOUBLE_MAX = r"Double\([ \t]*U?Int(?:64)?\.max[ \t]*\)(?![ \t]*\.nextDown\b)"
+# Double(Int.max), Double(Int64.max)는 2^63이라 UInt, UInt64 범위 안이다. Double(UInt.max), Double(UInt64.max)는 2^64라
+# 어느 정수 범위도 넘는다 (ai-agent-ios #1078 Codex 리뷰).
+_NOT_NEXT_DOWN = r"[ \t]*\)(?![ \t]*\.nextDown\b)"
+_DOUBLE_INT_MAX = r"Double\([ \t]*Int(?:64)?\.max" + _NOT_NEXT_DOWN
+_DOUBLE_UINT_MAX = r"Double\([ \t]*UInt(?:64)?\.max" + _NOT_NEXT_DOWN
+_ANY_INT = r"\bU?Int(?:8|16|32|64)?\("
+_BELOW_2_63 = r"\b(?:Int(?:8|16|32|64)?|UInt(?:8|16|32))\("
+
+
+def _num02(target, bound, g):
+    """target 정수로 바로 바꾸거나, 변수에 담았다가 다음 다섯 줄 안에서 바꾸는 min(…, bound).
+    사이에 같은 이름을 다시 선언하거나 다른 func가 시작하면 그 변수가 아니다."""
+    back = "\\" + g
+    other = r"(?![^\n]*\b(?:(?:let|var)[ \t]+" + back + r"\b|func\b))"
+    return (target + r"[ \t]*\(?[ \t]*min\([^;\n]*" + bound
+            + r"|\b(?:let|var)[ \t]+(\w+)(?:[ \t]*:[ \t]*Double)?[ \t]*=[ \t]*min\([^;\n]*" + bound
+            + r"[^\n]*\n(?:" + other + r"[^\n]*\n){0,4}?" + other + r"[^\n]*" + target + r"[ \t]*" + back + r"\b")
 
 
 RULES = [
@@ -52,12 +116,10 @@ RULES = [
     # `.nextDown`으로 한 칸 내린 상한은 2^63, 2^64보다 작아 정수 범위 안이므로 뺀다 (ai-agent-ios #1078 Codex 리뷰).
     # 자른 값을 정수로 바꿀 때만 건다. `Int64(min(…))`처럼 바로 바꾸는 줄과, `let capped = min(…)`에 담았다가
     # 다섯 줄 안에서 `UInt64(capped)`로 바꾸는 줄이다. Double로만 쓰는 min은 범위를 넘지 않는다 (ai-agent-ios #1078 Codex 리뷰).
-    # 여러 줄에 걸치므로 파일 전체에 건다. SwiftLint도 같은 정규식을 쓴다.
+    # 여러 줄에 걸치므로 파일 전체에 건다. SwiftLint도 같은 정규식을 쓴다. 바꾸는 정수가 상한을 담을 수 있으면 걸지 않는다.
     {"id": "NUM-02", "type": "input", "level": "error", "title": "Double(64비트 정수.max)를 상한으로 써서 다시 정수로 바꿈",
      "files": SDK, "skip_files": SKIP, "multiline": True,
-     "regex": r"\bU?Int(?:8|16|32|64)?\([ \t]*\(?[ \t]*min\([^;\n]*" + _DOUBLE_MAX +
-              r"|\b(?:let|var)[ \t]+(\w+)(?:[ \t]*:[ \t]*Double)?[ \t]*=[ \t]*min\([^;\n]*" + _DOUBLE_MAX +
-              r"[^\n]*\n(?:[^\n]*\n){0,4}?[^\n]*\bU?Int(?:8|16|32|64)?\([ \t]*\1\b"},
+     "regex": _num02(_BELOW_2_63, _DOUBLE_INT_MAX, "1") + "|" + _num02(_ANY_INT, _DOUBLE_UINT_MAX, "2")},
     # NUM-03: 초, 타임아웃, 남은 시간 값을 확인 없이 정수로 바꿈. NaN, 무한대, 범위 밖이면 종료
     {"id": "NUM-03", "type": "input", "level": "warning", "title": "시간 값(초, 타임아웃, 남은 시간)을 확인 없이 정수로 바꿈",
      "files": SDK, "skip_files": SKIP, "context": 3,

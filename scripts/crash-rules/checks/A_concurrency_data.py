@@ -49,6 +49,8 @@ class Blocks:
                     head = line[:c]
                     if not head.strip():
                         head = prev
+                    elif re.search(r"[:,&]\s*$", prev) and TYPE_OPEN.search(prev) and not re.search(r"[{}]", prev):
+                        head = prev + " " + head  # `extension A:` 다음 줄의 `B {`는 윗줄 선언의 본문이다
                     # 여러 줄에 걸친 func, init 선언은 닫는 괄호 줄에서 { 가 열린다. 선언 첫 줄을 찾아 본다.
                     if re.match(r"^\s*\)\s*((async|throws|rethrows)\s*)*(->[^{]*|where[^{]*)?$", head):
                         for k in range(i - 1, max(-1, i - 40), -1):
@@ -163,6 +165,9 @@ class Types:
         for k, l in enumerate(code):
             m = TYPE_DECL.search(l)
             if m and m.group(2) not in ("var", "func", "let", "subscript", "init"):
+                # 상속, 채택 목록이 다음 줄로 넘어가면 `{` 줄까지 이어 읽는다
+                head = " ".join(code[k:_brace_line(code, k) + 1])
+                m = TYPE_DECL.search(head, m.start())
                 decls.append((k, body_end(code, blocks, k), m.group(1), m.group(2), m.group(3)))
         # extension이 아닌 타입은 감싼 타입의 경로 뒤에 이름을 붙인다 (선언 순서라 바깥 타입이 먼저 나온다)
         self.spans = []
@@ -278,9 +283,21 @@ def is_value_type(typ):
     return t in VALUE_TYPES or re.fullmatch(r"(\d+|true|false|\d+\.\d+|-?\d+)", t) is not None
 
 
+def _brace_line(code, i, limit=10):
+    """i줄에서 시작한 선언이 본문 `{`를 여는 줄. `{`를 다음 줄에 두거나 채택 목록을 넘겨도 그 줄을 찾는다
+    (auth-ios #234, ai-agent-ios #1078 Damon 리뷰). 그 전에 `}`나 다른 선언이 나오면 i를 돌려준다."""
+    for j in range(i, min(len(code), i + limit)):
+        if "{" in code[j]:
+            return j
+        if "}" in code[j] or (j > i and re.match(r"\s*(?:@\w+\s+)*(?:(?:public|private|fileprivate|internal|open|final|static)\s+)*"
+                                                  r"(?:func|var|let|class|struct|enum|extension|actor|protocol|init)\b", code[j])):
+            return i
+    return i
+
+
 def body_end(code, blocks, i):
     d0 = blocks.depth(i)
-    j = i + 1
+    j = _brace_line(code, i) + 1
     while j < len(code) and blocks.depth(j) > d0:
         j += 1
     return j

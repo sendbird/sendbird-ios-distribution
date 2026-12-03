@@ -228,6 +228,19 @@ def _open_braces(code, i, col):
     return stack
 
 
+def _unmatched_close(s):
+    """s에 앞쪽에서 짝을 찾지 못한 `}`가 있는지."""
+    depth = 0
+    for c in s:
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            if not depth:
+                return True
+            depth -= 1
+    return False
+
+
 def _brace_head(code, j, k):
     """(j, k)의 '{' 앞에 있는 문장. Swift 문장은 줄바꿈으로 끝나므로, 윗줄이 쉼표나 여는 괄호, 연산자로 끝나거나
     이 줄이 닫는 괄호나 `->`, `else`, `where`, `as?` 같은 이어지는 말로 시작할 때만 윗줄을 붙인다.
@@ -236,6 +249,11 @@ def _brace_head(code, j, k):
     (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078, desk-ios #107 Damon 리뷰)."""
     parts = [code[j][:k]]
     for n in range(j - 1, max(-1, j - 12), -1):
+        # `}) else {`처럼 짝 없는 `}`가 남아 있으면 그 `{`가 있는 윗줄까지 붙인다. 조건 안의 여러 줄 클로저다
+        # (uikit-ios #1535 Damon 리뷰).
+        if _unmatched_close("\n".join(parts)):
+            parts.insert(0, code[n])
+            continue
         if re.search(r"[{};]", parts[0]):
             break
         prev = code[n].rstrip()

@@ -78,7 +78,26 @@ def _calls(code, a, b, name):
     return [j for j in range(a, b + 1) if rx.search(code[j]) and not FUNC_RE.search(code[j])]
 
 
-TYPE_RE = re.compile(r"\b(class|struct|enum|extension|actor|protocol)\s+(\w+)")
+TYPE_RE = re.compile(r"\b(class|struct|enum|extension|actor|protocol)\s+([\w.]+)")
+
+
+def _types(code):
+    """타입 본문 범위 [(시작 줄, 끝 줄, 타입 경로)]. 중첩 타입은 바깥 타입을 포함한 전체 경로(`Outer.Worker`)로 쓰고,
+    `extension Outer.Worker`는 그 경로의 타입으로 본다 (ai-agent-ios #1078 Damon 리뷰)."""
+    raw = [(i, _body_end(code, i), m.group(1), m.group(2)) for i, l in enumerate(code)
+           for m in [TYPE_RE.search(l)] if m and m.group(2) not in ("var", "func", "let")]
+    spans = []
+    for i, e, kind, name in raw:
+        if kind == "extension":
+            continue
+        outer = max(((s0, q) for s0, e0, q in spans if s0 < i <= e0), default=None)
+        spans.append((i, e, f"{outer[1]}.{name}" if outer else name))
+    names = {q for _, _, q in spans}
+    for i, e, kind, name in raw:
+        if kind == "extension":
+            parts = name.split(".")
+            spans.append((i, e, next((".".join(parts[n:]) for n in range(len(parts)) if ".".join(parts[n:]) in names), name)))
+    return spans
 
 
 def _split_top(text):
@@ -122,8 +141,7 @@ def _paren_text(code, i, col, limit=10):
 
 def _decls(code):
     """같은 파일의 func 선언: {"owner", "name", "s", "e", "params": [(이름표, 기본값 있음)], "locals": 매개변수 이름}."""
-    types = [(i, _body_end(code, i), m.group(2)) for i, l in enumerate(code)
-             for m in [TYPE_RE.search(l)] if m and m.group(2) not in ("var", "func", "let")]
+    types = _types(code)
     out = []
     for i, l in enumerate(code):
         m = FUNC_RE.search(l)
@@ -167,12 +185,18 @@ def _calls_to(code, caller, callee, decls, a=None):
     """caller 본문에서 callee로 이어지는 호출 줄. 같은 타입(타입 밖 함수는 그 타입에 같은 이름이 없을 때)의
     같은 시그니처 함수로만 잇고, caller의 매개변수(콜백) 이름과 같은 호출은 잇지 않는다 (ai-agent-ios #1077 Codex 리뷰)."""
     name = callee["name"]
-    if name in caller["locals"]:
-        return []
     if callee["owner"] != caller["owner"]:
         if callee["owner"] is not None or any(d["owner"] == caller["owner"] and d["name"] == name for d in decls):
             return []
-    return [j for j in _calls(code, caller["s"] + 1 if a is None else a, caller["e"], name) if _fits(callee, code, j, name)]
+    out = []
+    for j in _calls(code, caller["s"] + 1 if a is None else a, caller["e"], name):
+        # 매개변수 이름과 같은 맨이름 호출은 콜백이다. `self.start()`처럼 self를 붙이면 메서드다
+        # (auth-ios #234, ai-agent-ios #1077 Damon 리뷰).
+        if name in caller["locals"] and not re.search(r"\bself\??\." + re.escape(name) + r"\(", code[j]):
+            continue
+        if _fits(callee, code, j, name):
+            out.append(j)
+    return out
 
 
 def _try_lock_then_recurse(path, text, lines, code):
