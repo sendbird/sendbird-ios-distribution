@@ -399,13 +399,16 @@ def _check_static_var(path, text, lines, code):
             continue
         if b.protected(i):
             continue
+        # 선언 줄의 예외(nonisolated(unsafe), 잠금)는 여기서 본다. 규칙의 unless는 알리는 줄(쓰는 줄)에 걸리기 때문이다.
+        if re.search(r"NSLock|\.sync\s*\{|withLock|nonisolated\(unsafe\)", lines[i]):
+            continue
         name = m.group(1)
         # 같은 파일에서 실제로 고치는 static var만 본다 (선언만 var인 설정값은 뺌)
         wrx = re.compile(r"(?<![\w.])(?:Self\.|\w+\.)?" + name + r"\s*\??\s*(\[[^\]]*\]\s*(=|\+=|-=)(?!=)|\.(append|insert|remove\w*|updateValue|formUnion)\s*\(|(=|\+=|-=)(?!=))")
         writes = [k for k, l2 in enumerate(code) if k != i and wrx.search(l2) and not b.protected(k)]
-        if not writes:
-            continue
-        yield i + 1, f"잠금 없는 static var {name}을 {len(writes)}곳에서 고칩니다"
+        # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
+        for k in writes:
+            yield k + 1, f"잠금 없는 static var {name}(선언 {i + 1}행)을 잠금 없이 고칩니다"
 
 
 # SHARED-02: NSMapTable, NSHashTable, NSMutable* 컨테이너를 잠금 밖에서 고치거나 순회함

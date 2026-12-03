@@ -68,7 +68,9 @@ def fmt(h):
 
 
 GUIDE = ("규칙 설명과 고친 예는 team-claude/crash-review/에 있습니다. 오탐이면 그 줄 위에 "
-         "`// crash-rule:ignore <규칙 id> <이유>`를 적고, 기준 목록(baseline.json)에는 넣지 마세요.")
+         "`// crash-rule:ignore <규칙 id> <이유>`를 적습니다. 그 규칙이 .swiftlint.crash-rules.yml에도 있으면 "
+         "걸린 줄 끝에 `// swiftlint:disable:this crash_<규칙 id를 소문자로, -는 _로>`(예: crash_tear_01)도 붙여야 "
+         "빌드의 SwiftLint가 통과합니다. 두 검사기는 각자 자기 주석만 읽습니다. 기준 목록(baseline.json)에는 넣지 마세요.")
 
 
 def post(ev):

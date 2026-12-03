@@ -250,8 +250,10 @@ When writing or reviewing code:
 - `scripts/crash-rules/scan.py` checks the static rules on changed lines in CI (`Crash Rules` check), and
   SwiftLint runs the single-line ones in the build. In Claude Code, `.claude/settings.json` runs the same
   checks after every edit of a Swift file and again before you finish; fix every error it reports.
-- Suppress a line only with `// crash-rule:ignore <ID> <reason>` (scan.py) or
-  `// swiftlint:disable:next <rule>` plus a reason. A suppression without a reason fails CI.
+- Suppress a false positive with `// crash-rule:ignore <ID> <reason>` on the line above it. If the rule is
+  also in `.swiftlint.crash-rules.yml`, end the flagged line with `// swiftlint:disable:this crash_<id>`
+  as well (lowercase, `-` becomes `_`, e.g. `crash_tear_01`); scan.py and SwiftLint each read only their own
+  comment. A suppression without a reason fails CI.
   Never add entries to `scripts/crash-rules/baseline.json` to get a new violation through; CI fails
   when the baseline grows.
 - Rules without a static check are covered by review and by the test named in the rule. When you fix one of

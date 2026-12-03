@@ -2,7 +2,8 @@
 # 먼저 복사본이 ios-toolbox 원본 그대로인지 확인하고(verify.py), 그다음 바뀐 줄을 검사한다(scan.py).
 # error 규칙에 걸리면 실패하고, warning 규칙은 PR 화면에 주석으로만 남긴다.
 # 함께 막는 것: 이유 없는 crash-rule:ignore(IGNORE-00), 기준 목록에 새 지문을 넣어 통과시키는 것(BASELINE-00).
-# 이 job을 develop의 required status check로 지정해야 실패한 PR이 머지되지 않는다(저장소 관리자 설정).
+# 이 job을 PR이 머지되는 브랜치마다 required status check로 지정해야 실패한 PR이 머지되지 않는다(저장소 관리자 설정).
+# 예: develop과 main, AI Agent v2는 reseat. 끝내기 전 검사의 기준 브랜치는 scripts/crash-rules/manifest.json의 base에 있다.
 name: Crash Rules
 
 # paths 필터를 두지 않는다. ABI-03, ABI-04, OPS-02는 podspec, project.yml, 스크립트처럼 Swift가 아닌 파일을 본다.

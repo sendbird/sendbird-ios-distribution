@@ -244,14 +244,19 @@ def _cached_strip(path_abs, text, lines):
 STRIP_VERSION = "3"
 
 
+def rule_covers(r, path):
+    """규칙 r이 이 경로를 검사하는지."""
+    if not path.endswith(rule_exts(r)):
+        return False
+    if "files" in r and not re.search(r["files"], path):
+        return False
+    return bool(r.get("include_tests")) or not (re.search(r.get("skip_files", DEFAULT_SKIP), path)
+                                                 or re.search(ROOT_SKIP, path) or re.search(GENERATED_SKIP, path))
+
+
 def run_rule(r, path, text, lines, code):
     hits = []
-    if not path.endswith(rule_exts(r)):
-        return hits
-    if "files" in r and not re.search(r["files"], path):
-        return hits
-    if not r.get("include_tests") and (re.search(r.get("skip_files", DEFAULT_SKIP), path)
-                                       or re.search(ROOT_SKIP, path) or re.search(GENERATED_SKIP, path)):
+    if not rule_covers(r, path):
         return hits
     if "check" in r:
         # check와 regex가 함께 있으면 check를 쓴다. regex는 SwiftLint로 옮길 때만 쓴다(INPUT-09).
@@ -274,12 +279,38 @@ def run_rule(r, path, text, lines, code):
     return hits
 
 
+def script_comment_lines(path, lines):
+    """.swift가 아닌 파일에서 줄마다 억제 주석만 남긴다. 따옴표 안의 글자는 주석으로 보지 않는다.
+    xcconfig는 //부터, 나머지(yml, sh, py, podspec)는 줄 처음이나 공백 뒤의 #부터 주석이다.
+    주석이 crash-rule:ignore로 시작할 때만 억제 주석이다. 설명 주석이 문장 중간에 이 이름을 적은 것은 억제가 아니다
+    (예: sync가 넣는 workflow 머리말의 「이유 없는 crash-rule:ignore(IGNORE-00)」)."""
+    slash = path.endswith(".xcconfig")
+    out = []
+    for l in lines:
+        q, i, cut = None, 0, ""
+        while i < len(l):
+            c = l[i]
+            if q:
+                if c == "\\" and q == '"':
+                    i += 2
+                    continue
+                if c == q:
+                    q = None
+            elif c in "'\"":
+                q = c
+            elif (slash and l.startswith("//", i)) or (not slash and c == "#" and (i == 0 or l[i - 1] in " \t")):
+                cut = l[i:]
+                break
+            i += 1
+        out.append(cut if re.match(r"(#|//)\s*crash-rule:ignore\b", cut) else "")
+    return out
+
+
 def directive_lines(path, text, lines):
-    """억제 주석을 읽을 줄 목록. .swift는 주석 안의 글자만 본다. 문자열 안의 같은 글자로는 끄지 못한다.
-    .swift가 아닌 파일(podspec, yml)은 원문 그대로 본다."""
+    """억제 주석을 읽을 줄 목록. 실제 주석 안의 글자만 본다. 문자열 안의 같은 글자로는 끄지 못한다."""
     if "crash-rule:ignore" not in text:
         return lines
-    return comment_lines(lines) if path.endswith(".swift") else lines
+    return comment_lines(lines) if path.endswith(".swift") else script_comment_lines(path, lines)
 
 
 def suppressed(lines, n, rid):
@@ -292,24 +323,52 @@ def suppressed(lines, n, rid):
     return False
 
 
-def diff_lines(root, base, exts=(".swift",), worktree=False):
+def _git_path(p):
+    """git diff 머리줄의 경로. 공백이 있는 경로 뒤에 붙는 탭을 떼고, 따옴표로 감싼 경로(C 이스케이프)를 푼다."""
+    p = p.rstrip("\n")
+    if p.endswith("\t"):
+        p = p[:-1]
+    if len(p) >= 2 and p[0] == '"' and p[-1] == '"':
+        p = p[1:-1].encode("utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+    return p
+
+
+def _line_count(root, f):
+    try:
+        with open(os.path.join(root, f), encoding="utf-8", errors="ignore") as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return 0
+
+
+def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None):
     """base에서 갈라진 뒤 바뀐 줄. (added, touched) 두 dict를 돌려준다. 키는 파일, 값은 줄 번호(1부터) 집합.
 
     added   새로 들어오거나 바뀐 줄.
     touched added에 지운 자리를 더한 것. 줄만 지운 hunk(+N,0)는 N줄 뒤를 지웠다는 뜻이라 N과 N+1을 넣는다.
     worktree=True면 커밋하지 않은 변경과 추적하지 않는 새 파일까지 넣는다.
+    whole_if(원래 경로, 옮긴 경로)가 참인 이동은 옮긴 파일 전체를 바뀐 줄로 본다. 내용이 같은 이동은 hunk가 없어
+    그대로 두면 검사에서 빠진다. SDK 안에서 옮긴 파일까지 전체로 보면 기준 목록의 기존 위반이 새 위반으로 나와서 나눈다.
     """
     pats = [f"*{e}" for e in exts]
     if worktree:
         mb = subprocess.run(["git", "-C", root, "merge-base", base, "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-        cmd = ["git", "-C", root, "diff", "-U0", mb, "--"] + pats
+        cmd = ["git", "-C", root, "-c", "core.quotePath=false", "diff", "-U0", mb, "--"] + pats
     else:
-        cmd = ["git", "-C", root, "diff", "-U0", f"{base}...HEAD", "--"] + pats
+        cmd = ["git", "-C", root, "-c", "core.quotePath=false", "diff", "-U0", f"{base}...HEAD", "--"] + pats
     out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
-    added, touched, cur = {}, {}, None
+    added, touched, cur, src = {}, {}, None, None
     for l in out.split("\n"):
+        if l.startswith("rename from "):
+            src = _git_path(l[len("rename from "):])
+        elif l.startswith("rename to ") and src is not None:
+            dst = _git_path(l[len("rename to "):])
+            if whole_if and whole_if(src, dst):
+                added[dst] = set(range(1, _line_count(root, dst) + 1)); touched[dst] = set(added[dst])
+            src = None
         if l.startswith("+++ "):
-            cur = l[6:] if l.startswith("+++ b/") else None
+            p = _git_path(l[4:])
+            cur = p[2:] if p.startswith("b/") else None
             if cur:
                 added.setdefault(cur, set()); touched.setdefault(cur, set())
         m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", l)
@@ -320,13 +379,11 @@ def diff_lines(root, base, exts=(".swift",), worktree=False):
             else:
                 touched[cur].update((s, s + 1))
     if worktree:
-        new = subprocess.run(["git", "-C", root, "ls-files", "--others", "--exclude-standard", "--"] + pats,
-                             capture_output=True, text=True, check=True).stdout.split("\n")
+        # -z: 특수 문자가 든 경로를 따옴표로 감싸지 않고 그대로 받는다
+        new = subprocess.run(["git", "-C", root, "ls-files", "-z", "--others", "--exclude-standard", "--"] + pats,
+                             capture_output=True, text=True, check=True).stdout.split("\0")
         for f in filter(None, new):
-            try:
-                n = sum(1 for _ in open(os.path.join(root, f), encoding="utf-8", errors="ignore"))
-            except OSError:
-                continue
+            n = _line_count(root, f)
             added[f] = set(range(1, n + 1)); touched[f] = set(added[f])
     return added, touched
 
@@ -493,7 +550,9 @@ def main():
             print(f'{r["id"]:<12} {r["level"]:<8} {r["title"]}')
         return
     exts = tuple(sorted({e for r in rules for e in rule_exts(r)}))
-    added, touched = diff_lines(a.root, a.diff, exts, a.worktree) if a.diff else (None, None)
+    # 검사 밖(Tests/ 등)에서 어떤 규칙의 범위로 옮겨 온 파일은 전체를 검사한다
+    entering = lambda src, dst: any(rule_covers(r, dst) and not rule_covers(r, src) for r in rules)
+    added, touched = diff_lines(a.root, a.diff, exts, a.worktree, entering) if a.diff else (None, None)
     only = set(touched) if touched is not None else None
     if a.files:
         want = {os.path.normpath(f) for f in a.files.split(",") if f}
@@ -509,7 +568,8 @@ def main():
     if keep:
         hits = [h for h in hits if keep(h)]
     if added is not None:
-        hits += ignore_hits(a.root, {f: l for f, l in added.items() if f.endswith(".swift")}, known)
+        # 검사하는 모든 확장자를 본다. yml, sh, xcconfig의 억제 주석도 규칙을 끄기 때문이다.
+        hits += ignore_hits(a.root, added, known)
     if a.guard_baseline and a.diff:
         hits += baseline_growth(a.root, a.diff, a.guard_baseline)
     if a.json:

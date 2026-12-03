@@ -439,8 +439,15 @@ def _check_xcframework_dsym(path, text, lines, code):
             if not lines[j].rstrip().endswith(("\\", ",", "[", "(")) and j > i:
                 break
         joined = " ".join(cmd)
-        if re.search(r"-framework\b", joined) and "-debug-symbols" not in joined and "debug-symbols" not in text:
-            yield i + 1, "dynamic framework에 -debug-symbols가 없어 배포물에 dSYM이 들어가지 않습니다."
+        # 인자를 배열로 모아 넘기면("${args[@]}") 명령 줄만으로는 셀 수 없어 넘어간다
+        if re.search(r"\[@\]|\$@", joined):
+            continue
+        frameworks = len(re.findall(r"(?<![\w-])-framework\b", joined))
+        dsyms = len(re.findall(r"(?<![\w-])-debug-symbols\b", joined))
+        # 슬라이스(-framework)마다 -debug-symbols가 있어야 한다. 하나라도 빠지면 그 슬라이스의 크래시는 기호화되지 않는다.
+        if frameworks > dsyms:
+            yield i + 1, (f"dynamic framework 슬라이스 {frameworks}개 중 {frameworks - dsyms}개에 -debug-symbols가 없어 "
+                          "배포물에 그 슬라이스의 dSYM이 들어가지 않습니다.")
 
 
 RULES = [
@@ -491,5 +498,5 @@ RULES = [
     {"id": "ABI-04B", "type": "abi", "level": "warning", "title": "같은 소스로 배포하는 제품끼리 Chat 최소 버전이 다름",
      "check": _check_min_chat_split, "ext": [".xcconfig"], "files": r"(^|/)Configurations/[^/]+\.xcconfig$"},
     {"id": "OPS-02", "type": "unknown", "level": "warning", "title": "xcframework에 dSYM을 넣지 않음",
-     "check": _check_xcframework_dsym, "ext": [".sh", ".py"], "files": r"(^|/)scripts?/"},
+     "check": _check_xcframework_dsym, "ext": [".sh", ".py"], "files": r"(^|/)scripts?/|^[^/]+\.(sh|py)$"},
 ]
