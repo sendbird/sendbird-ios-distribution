@@ -1,7 +1,7 @@
 {
  "source": "sendbird/ios-toolbox",
  "path": "CrashRules",
- "commit": "258fe05affc704c7cf6ac94a3caca32c30cad290",
+ "commit": "14027ecfd6101c604648c262a84151c5bebf76ef",
  "base": "origin/main",
  "files": {
   ".github/workflows/crash-rules.yml": "b20df17f0d239f6cb2fd93366ee9a4e1bcf9016c4e5561badbddb595a91935ac",
@@ -12,7 +12,7 @@
   "scripts/crash-rules/checks/C_ui.py": "06e62cd5a02f0d890968cdf2199fb83a6d0ff3947940d4b187c05fb2596878df",
   "scripts/crash-rules/checks/D_input.py": "e1a94420dd982d860d81e1650eea82201245485d1541a987b15bfa190c396194",
   "scripts/crash-rules/checks/E_memory_build_ops.py": "1651d2bad94a88a9d484126ac88cee44e3681338a755851d2f1a320d540245ee",
-  "scripts/crash-rules/checks/F_team.py": "673aec4709d15cea3f06a97b1a2a3aca34040713929b89f66c706305ca555fee",
+  "scripts/crash-rules/checks/F_team.py": "e6aa0e50a43f6d18bc9dd4254d4fb2e5a12f25ee4d4f64532652f4fb7eb444fc",
   "scripts/crash-rules/checks/G_recheck_a.py": "cef644f0e2c98691a51f09515f7a5e722159c4e85217e2426b0bc4dd35e6f0ac",
   "scripts/crash-rules/checks/G_recheck_b.py": "3831da7929e4ed43755e5bc1197b71ccc9c81f9dfda230704cb8f33c63873028",
   "scripts/crash-rules/checks/G_recheck_c.py": "1d07f107210d9dd3468c474da40f3315d60371b0a9ef51286f698996ea6ba60b",

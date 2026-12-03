@@ -39,6 +39,10 @@ def _constraint_in_layout(path, text, lines, code):
             if opened and depth <= 0: break
 
 
+# NUM-02: 64비트 정수의 최댓값을 Double로 바꾼 상한. `.nextDown`으로 한 칸 내린 것은 뺀다.
+_DOUBLE_MAX = r"Double\([ \t]*U?Int(?:64)?\.max[ \t]*\)(?![ \t]*\.nextDown\b)"
+
+
 RULES = [
     # NUM-01: rawValue가 UInt인 OptionSet의 hash를 Int(rawValue)로 만듦
     {"id": "NUM-01", "type": "input", "level": "error", "title": "UInt rawValue를 hash에서 Int(rawValue)로 바꿈",
@@ -46,9 +50,14 @@ RULES = [
     # NUM-02: Double(UInt64.max)나 Double(Int64.max)를 상한으로 써서 다시 정수로 바꿈. 2^64, 2^63으로 반올림돼 범위를 넘음
     # 64비트 정수(Int, UInt, Int64, UInt64)만 본다. Int32 이하의 최댓값은 Double로 정확히 나타나서 넘지 않는다.
     # `.nextDown`으로 한 칸 내린 상한은 2^63, 2^64보다 작아 정수 범위 안이므로 뺀다 (ai-agent-ios #1078 Codex 리뷰).
+    # 자른 값을 정수로 바꿀 때만 건다. `Int64(min(…))`처럼 바로 바꾸는 줄과, `let capped = min(…)`에 담았다가
+    # 다섯 줄 안에서 `UInt64(capped)`로 바꾸는 줄이다. Double로만 쓰는 min은 범위를 넘지 않는다 (ai-agent-ios #1078 Codex 리뷰).
+    # 여러 줄에 걸치므로 파일 전체에 건다. SwiftLint도 같은 정규식을 쓴다.
     {"id": "NUM-02", "type": "input", "level": "error", "title": "Double(64비트 정수.max)를 상한으로 써서 다시 정수로 바꿈",
-     "files": SDK, "skip_files": SKIP,
-     "regex": r"\bmin\([^;]*Double\(\s*U?Int(64)?\.max\s*\)(?!\s*\.nextDown\b)"},
+     "files": SDK, "skip_files": SKIP, "multiline": True,
+     "regex": r"\bU?Int(?:8|16|32|64)?\([ \t]*\(?[ \t]*min\([^;\n]*" + _DOUBLE_MAX +
+              r"|\b(?:let|var)[ \t]+(\w+)(?:[ \t]*:[ \t]*Double)?[ \t]*=[ \t]*min\([^;\n]*" + _DOUBLE_MAX +
+              r"[^\n]*\n(?:[^\n]*\n){0,4}?[^\n]*\bU?Int(?:8|16|32|64)?\([ \t]*\1\b"},
     # NUM-03: 초, 타임아웃, 남은 시간 값을 확인 없이 정수로 바꿈. NaN, 무한대, 범위 밖이면 종료
     {"id": "NUM-03", "type": "input", "level": "warning", "title": "시간 값(초, 타임아웃, 남은 시간)을 확인 없이 정수로 바꿈",
      "files": SDK, "skip_files": SKIP, "context": 3,
