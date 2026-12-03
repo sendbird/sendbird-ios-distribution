@@ -1,0 +1,85 @@
+# -*- coding: utf-8 -*-
+# 묶음 F: 팀원 자료에만 있던 모양. 숫자 변환(NUM), NSRange(RANGE), layout 중 constraint 생성(LAYOUT), C 버퍼 해제(HYG-06).
+import re
+
+from sdk_paths import SDK  # 배포되는 SDK 소스 폴더 목록
+SKIP = (r"(^|/)(Tests?|UnitTests|IntegrationTests|.*Tests|Pods|Carthage|\.build|DerivedData|Sample[^/]*|Example[^/]*"
+        r"|fastlane|vendor|ThirdParty|SwiftProtobuf|ProtobufSupport|ProtoBuf/Source)/|\.pb\.swift$|TestHelper")
+
+
+def _uint_raw_hash(path, text, lines, code):
+    # rawValue가 UInt인 타입에서만 Int(rawValue)가 종료된다. Int rawValue면 그대로 안전하다.
+    if not re.search(r"\brawValue\s*:\s*UInt\b|RawValue\s*=\s*UInt\b|:\s*UInt\s*\{|init\(rawValue:\s*UInt\)", text):
+        return
+    for i, l in enumerate(code):
+        if re.search(r"\bvar\s+hash\s*:\s*Int\s*\{\s*(return\s+)?Int\(\s*(self\.)?rawValue\s*\)", l):
+            yield i + 1, "UInt rawValue를 Int(rawValue)로 바꿈. UInt.max에서 종료"
+
+
+def _replace_then_old_range(path, text, lines, code):
+    # replaceCharacters(in: m.range, ...) 바로 뒤에 같은 m.range로 속성을 붙이면, 치환으로 짧아진 문자열의 범위를 넘는다.
+    for i, l in enumerate(code):
+        m = re.search(r"\breplaceCharacters\(\s*in:\s*(\w+)\.range\b", l)
+        if not m: continue
+        for j in range(i + 1, min(i + 4, len(code))):
+            if re.search(r"\.(addAttribute|addAttributes|setAttributes)\(.*range:\s*" + re.escape(m.group(1)) + r"\.range\b", code[j]):
+                yield j + 1, "치환 전 match.range로 속성을 붙임. 치환 뒤 문자열이 짧아지면 NSRangeException"
+
+
+def _constraint_in_layout(path, text, lines, code):
+    # layoutSubviews와 viewDidLayoutSubviews는 여러 번 불린다. 그 안에서 constraint를 새로 활성화하면 계속 쌓인다.
+    for i, l in enumerate(code):
+        if not re.search(r"\boverride\s+(public\s+|open\s+)?func\s+(layoutSubviews|viewDidLayoutSubviews)\s*\(", l): continue
+        depth, opened = 0, False
+        for j in range(i, len(code)):
+            depth += code[j].count("{") - code[j].count("}")
+            opened = opened or "{" in code[j]
+            if j > i and re.search(r"\.constraint\([^)]*\)\s*\.isActive\s*=\s*true|NSLayoutConstraint\.activate\(", code[j]):
+                yield j + 1, "layout 중에 constraint를 새로 활성화함. 부를 때마다 쌓임"
+            if opened and depth <= 0: break
+
+
+RULES = [
+    # NUM-01: rawValue가 UInt인 OptionSet의 hash를 Int(rawValue)로 만듦
+    {"id": "NUM-01", "type": "input", "level": "error", "title": "UInt rawValue를 hash에서 Int(rawValue)로 바꿈",
+     "files": SDK, "skip_files": SKIP, "check": _uint_raw_hash},
+    # NUM-02: Double(UInt64.max)나 Double(Int64.max)를 상한으로 써서 다시 정수로 바꿈. 2^64, 2^63으로 반올림돼 범위를 넘음
+    {"id": "NUM-02", "type": "input", "level": "error", "title": "Double(정수.max)를 상한으로 써서 다시 정수로 바꿈",
+     "files": SDK, "skip_files": SKIP,
+     "regex": r"\bmin\([^;]*Double\(\s*U?Int(8|16|32|64)?\.max\s*\)"},
+    # NUM-03: 초, 타임아웃, 남은 시간 값을 확인 없이 정수로 바꿈. NaN, 무한대, 범위 밖이면 종료
+    {"id": "NUM-03", "type": "input", "level": "warning", "title": "시간 값(초, 타임아웃, 남은 시간)을 확인 없이 정수로 바꿈",
+     "files": SDK, "skip_files": SKIP, "context": 3,
+     "regex": r"\b(U?Int)(8|16|32|64)?\(\s*\(?\s*[\w\.\?]*([tT]imeout|[cC]ount[dD]own|[rR]emaining)\w*",
+     "unless": r"isFinite|isNaN|clamping:|exactly:|\.rawValue\b"},
+    # NUM-04: 공개 설정의 Int 값을 확인 없이 UInt로 바꿈. 음수면 종료
+    {"id": "NUM-04", "type": "input", "level": "warning", "title": "설정이나 인자의 Int 값을 확인 없이 UInt로 바꿈",
+     "files": SDK, "skip_files": SKIP, "context": 3,
+     "regex": r"\bUInt\(\s*[\w\.\?]*\.\w*([lL]imit|[sS]ize|[oO]ffset)\s*\)",
+     "unless": r"max\(\s*0|>=\s*0|>\s*0|clamping:|exactly:"},
+    # NUM-05: 버전 문자열을 숫자로 합칠 때 곱셈. 저장값이 크면 overflow
+    {"id": "NUM-05", "type": "input", "level": "error", "title": "버전 문자열 숫자를 곱해 합침",
+     "files": SDK + r".*Version\w*\.swift$", "skip_files": SKIP,
+     "regex": r"\*\s*Int\(\s*(power|pow\()|\*\s*1_?000_?000\b"},
+    # NUM-06: 문자열에서 읽은 Double을 isFinite 확인 없이 크기나 레이아웃 값으로 씀
+    {"id": "NUM-06", "type": "input", "level": "warning", "title": "문자열에서 읽은 Double을 확인 없이 크기 값으로 씀",
+     "files": SDK, "skip_files": SKIP, "context": 15,
+     "regex": r"CGFloat\(\s*Double\(|flatMap\(\s*Double\.init\s*\)",
+     "unless": r"isFinite|isNaN"},
+    # RANGE-01: count - 1로 NSRange location을 만듦. 빈 문자열이면 -1
+    {"id": "RANGE-01", "type": "input", "level": "warning", "title": "count - 1로 NSRange location을 만듦",
+     "files": SDK, "skip_files": SKIP, "context": 3,
+     "regex": r"NSRange\(\s*location:\s*[^,]*\.count[^,]*-\s*1\b|NSMakeRange\(\s*[^,]*\.count[^,]*-\s*1\b",
+     "unless": r"isEmpty|count\s*>\s*0|max\(\s*0"},
+    # RANGE-02: 치환한 뒤 치환 전 범위로 속성을 붙임
+    {"id": "RANGE-02", "type": "input", "level": "error", "title": "치환한 뒤 치환 전 범위로 속성을 붙임",
+     "files": SDK, "skip_files": SKIP, "check": _replace_then_old_range},
+    # LAYOUT-01: layoutSubviews 안에서 constraint를 새로 활성화함
+    {"id": "LAYOUT-01", "type": "memory", "level": "warning", "title": "layoutSubviews 안에서 constraint를 새로 활성화함",
+     "files": SDK, "skip_files": SKIP, "check": _constraint_in_layout},
+    # HYG-06: C API가 돌려준 문자열 버퍼를 String(cString:)으로 읽고 free하지 않음
+    {"id": "HYG-06", "type": "new:not-crash", "level": "warning", "title": "C API가 돌려준 버퍼를 free하지 않음",
+     "files": SDK, "skip_files": SKIP, "context": 3,
+     "regex": r"String\(\s*cString:\s*cmark_render_\w+\(",
+     "unless": r"\bfree\("},
+]

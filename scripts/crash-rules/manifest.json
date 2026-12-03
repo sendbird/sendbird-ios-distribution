@@ -1,0 +1,55 @@
+{
+ "source": "sendbird/ios-toolbox",
+ "path": "CrashRules",
+ "commit": "a14c690ae01ea43f3260abf57f298c48b80ba3a3",
+ "base": "origin/main",
+ "files": {
+  ".github/workflows/crash-rules.yml": "1552c2e4c190755f547c445c076164516789189951ce28c6ba8118760da6ea9d",
+  "AGENTS.md#crash-rules": "90008ded867cb44bcbab493645fe98d5924da6283dea45b3dbf7ad6db468c7c8",
+  "scripts/crash-rules/.gitignore": "046032151fe6113c18a8d7d9971c557e81129ca1ba244e5263d54b7e0e6f9643",
+  "scripts/crash-rules/checks/A_concurrency_data.py": "4c7232eecd250a2dd089d4f8685960b52d9a90bc5ef561301f913cb93f6711a0",
+  "scripts/crash-rules/checks/B_flow_lifecycle.py": "8e8f72afc5980cf3b98b18aef70d02e47485b2aa6099481a478bd23be7ce1bd4",
+  "scripts/crash-rules/checks/C_ui.py": "f5015621a96d7feda5a9b0e7eb6de6eb1325e78faaa798aa024fba5e7227ac13",
+  "scripts/crash-rules/checks/D_input.py": "1426259c38ed785e31013bff3178e785434801e9a7f930745af78d29774811d3",
+  "scripts/crash-rules/checks/E_memory_build_ops.py": "24f9fb2d64e1cd9a824a87bc4c5db22f0a0026a544b099c3ec576beb253358c9",
+  "scripts/crash-rules/checks/F_team.py": "3b208283f8eb351cdbc2bd3e59813e239dadbbb9ed326c106b746d8acff45f0b",
+  "scripts/crash-rules/checks/G_recheck_a.py": "cef644f0e2c98691a51f09515f7a5e722159c4e85217e2426b0bc4dd35e6f0ac",
+  "scripts/crash-rules/checks/G_recheck_b.py": "49bf4c42f93d1c34a41ecce6879074e7d2d657ae0c00456f3be26b0bc6b9317a",
+  "scripts/crash-rules/checks/G_recheck_c.py": "1d07f107210d9dd3468c474da40f3315d60371b0a9ef51286f698996ea6ba60b",
+  "scripts/crash-rules/checks/H_opsmap.py": "8102a788ccce1dcacabd333f6cc2fc6f0240df9ba912ef897fd8f0f54c521711",
+  "scripts/crash-rules/hook.py": "7e1cd670c026ba6d2c4627d4c1a6eb16d0d197a698d32b1e84b9f516e21cd37d",
+  "scripts/crash-rules/scan.py": "b7b35b19d3cb81ccb867310f87359cc83dd8c5cf4daa6bf6e3a1da915a485ca9",
+  "scripts/crash-rules/sdk_paths.py": "fcfc044253e2bd1b34921b640c03b9c538c0c54443932172e77b2bf64a4e146c",
+  "scripts/crash-rules/verify.py": "a17f42c6fa52f2a167460df9a1596b11284cf7f67c1ed2d958462bdcdc8d4210",
+  "team-claude/crash-review-agent.md": "cc9433f86c1eac2f1bf42a62fe0a3923327a844540cefae36761fee835c57025",
+  "team-claude/crash-review-checklist.md": "6ba3c78b506ecec51b2126fb041a1c58c53bf19b400dbed0b284c8012943b1e4",
+  "team-claude/crash-review/abi.md": "b2124383539c9186274d555e9296e03e6b3003295d6b94d86f22478949138596",
+  "team-claude/crash-review/count.md": "15acca21e9a8562622fa50d1b6207a1fdd80045b43ae7f5926e93bffccf4ba77",
+  "team-claude/crash-review/field.md": "6cb3b58744487eb72325ed433e9a2d0515a2a02fb1d5cb998eedd51b22fb0d99",
+  "team-claude/crash-review/input.md": "935e83e30dcf87d27082a535fe9a6a0f8b838ff1e5c901574d511c1fbcf2dc11",
+  "team-claude/crash-review/lock.md": "820b8a4103ff7d6777a19fbbd235bbd2c77a494e573e2f435581287776344f82",
+  "team-claude/crash-review/memory.md": "0d5e0b311c1180e4b173f2d5caea6bdb99f2994114cfe4e4675a0e9c883f2554",
+  "team-claude/crash-review/new-fatal-copy.md": "776a697e29ecce15ccc601764df102ddd181af6153afe0867d8c7fd4eae0130a",
+  "team-claude/crash-review/new-not-crash.md": "ddc44816effb0e855e0da5b30892feda942269bf37bbf757013c2225d8bc5a9d",
+  "team-claude/crash-review/new-recursion.md": "6fcb5871a97ba935db68aa07787ce9e705ea7d0554140c669fd5381f754a3e0e",
+  "team-claude/crash-review/new-unsafe-collection.md": "2a78ca0980ee7a5e4461a276d5cca1ff98f66c0d8864bd6e5a527cd3f5394ad1",
+  "team-claude/crash-review/shared.md": "e0766d2e86a1d2e34e8bacbbccc0fc0dbde2a1b873f747c2c5ee822bb690ef98",
+  "team-claude/crash-review/teardown.md": "e04b55094c279eb7c85c2654116be974a2a8e106f26f0a134ecc8950495c9de5",
+  "team-claude/crash-review/twice.md": "a72775d86a136ed128628615f0e2b32fc98197a5e988c451cb708a2b12be42c5",
+  "team-claude/crash-review/uithread.md": "dfa3037ffcf39a25c1ea480973434ded2e4b605a1284231e1402daaa9476f51b",
+  "team-claude/crash-review/unknown.md": "d183b11ede3aa2786ebf6c636ae91b41f82f6c0002dcda2af8c839777a34ab39"
+ },
+ "hooks": [
+  {
+   "event": "PostToolUse",
+   "matcher": "Edit|Write|MultiEdit",
+   "command": "python3 -I -c 'import json,os,subprocess as s,sys;d=sys.stdin.read();e=json.loads(d or \"{}\");H=\"scripts/crash-rules/hook.py\";f=(e.get(\"tool_input\") or {}).get(\"file_path\") or \"\";top=lambda p:s.run([\"git\",\"-C\",p,\"rev-parse\",\"--show-toplevel\"],capture_output=True,text=True).stdout.strip() if p and os.path.isdir(p) else \"\";r=next((t for t in map(top,(os.path.dirname(f),e.get(\"cwd\"),os.getcwd())) if t and os.path.isfile(os.path.join(t,H))),\"\");sys.exit(s.run([sys.executable,\"-I\",os.path.join(r,H),sys.argv[1]],input=d,text=True).returncode if r else 0)' post"
+  },
+  {
+   "event": "Stop",
+   "matcher": "",
+   "command": "python3 -I -c 'import json,os,subprocess as s,sys;d=sys.stdin.read();e=json.loads(d or \"{}\");H=\"scripts/crash-rules/hook.py\";f=(e.get(\"tool_input\") or {}).get(\"file_path\") or \"\";top=lambda p:s.run([\"git\",\"-C\",p,\"rev-parse\",\"--show-toplevel\"],capture_output=True,text=True).stdout.strip() if p and os.path.isdir(p) else \"\";r=next((t for t in map(top,(os.path.dirname(f),e.get(\"cwd\"),os.getcwd())) if t and os.path.isfile(os.path.join(t,H))),\"\");sys.exit(s.run([sys.executable,\"-I\",os.path.join(r,H),sys.argv[1]],input=d,text=True).returncode if r else 0)' stop"
+  }
+ ],
+ "swiftlint_refs": []
+}

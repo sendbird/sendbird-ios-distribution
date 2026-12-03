@@ -1,0 +1,527 @@
+# -*- coding: utf-8 -*-
+"""iOS 크래시 규칙 스캐너.
+
+규칙은 checks/*.py 의 RULES 목록에 있다. 의존성 없이 python3 표준 라이브러리만 쓴다.
+
+  python3 scan.py --root <repo>                     # 저장소 전체 검사
+  python3 scan.py --root <repo> --diff origin/develop  # PR에서 바뀐 줄에 걸린 것만
+  python3 scan.py --root <repo> --baseline b.json   # 기준 목록에 없는 새 위반만
+  python3 scan.py --root <repo> --write-baseline b.json
+  python3 scan.py --list                            # 규칙 목록
+  python3 scan.py --root <repo> --files a.swift,b.swift --baseline b.json   # 지정한 파일만 (Claude Code 훅)
+  python3 scan.py --root <repo> --diff origin/develop --worktree            # 커밋 안 한 변경과 새 파일까지
+  python3 scan.py --root <repo> --diff origin/develop --guard-baseline scripts/crash-rules/baseline.json
+                                                    # 기준 목록이 base보다 늘었으면 실패
+
+레벨 덮어쓰기: scan.py 옆에 levels.json({"FIELD-05": "error"})이 있으면 규칙의 level을 그 값으로 바꾼다.
+diff 모드에서는 새로 넣은 억제 주석도 본다. 이유가 없거나 모르는 규칙 id면 error(IGNORE-00), 있으면 warning(IGNORE-01)으로 알린다.
+
+diff 모드의 범위: 걸린 줄이 바뀐 줄이거나, 걸린 줄을 감싼 함수 안에서 줄이 바뀌거나 지워졌으면 본다.
+보호 코드 한 줄만 지운 PR(예: close()에서 `database = nil` 삭제)도 같은 함수의 기존 줄에 걸린 위반으로 잡는다.
+.swift가 아닌 파일(podspec, workflow 같은 파일 단위 규칙)은 파일이 바뀌었으면 그 파일의 위반을 모두 본다.
+
+기준 목록(baseline.json): [{"fp": 지문, "rule": 규칙, "file": 경로, "count": 횟수}]. 같은 줄 모양이 한 파일에
+여러 번 있으면 지문이 같으므로 횟수로 센다. 횟수보다 많이 걸리면 늘어난 만큼 새 위반이다.
+
+규칙 하나의 모양:
+  {"id": "FIELD-01", "type": "field", "level": "error" | "warning",
+   "title": "한 줄 설명", "files": r"정규식(경로)", "skip_files": r"정규식(경로)",
+   "regex": r"정규식(줄 단위)" 또는 "check": 함수(path, text, lines, code) -> [(줄 번호, 메시지)],
+   # 둘 다 있으면 scan.py는 check를 쓰고, regex는 SwiftLint 설정을 만들 때만 쓴다
+   "multiline": True  # regex를 줄 단위가 아니라 파일 전체에 건다. 걸린 위치의 첫 줄을 보고한다
+   "unless": r"정규식(같은 줄이나 앞뒤 문맥에 있으면 통과)", "context": 3,
+   "ext": [".swift"]  # 검사할 확장자. 예: [".podspec", ".xcconfig", ".yml"]. .swift가 아니면 code는 원문 그대로}
+
+억제: 해당 줄이나 바로 윗줄에 `// crash-rule:ignore FIELD-01 이유`를 쓴다. 여러 규칙은 `FIELD-01, TEAR-01 이유`.
+규칙 id는 정확히 같은 것만 끈다. 이유 안의 글자는 규칙 id로 읽지 않는다. 실제 주석만 읽고 문자열 안의 같은 글자는 무시한다.
+"""
+import argparse, collections, hashlib, importlib.util, json, os, re, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# checks/*.py가 sdk_paths.py를 읽는다. -I로 실행하면 스크립트 폴더가 sys.path에 없어 붙인다.
+# 맨 뒤에 붙여 같은 폴더의 파일이 표준 라이브러리 이름을 가로채지 못하게 한다.
+if HERE not in sys.path:
+    sys.path.append(HERE)
+DEFAULT_SKIP = r"(^|/)(Tests?|UnitTests|IntegrationTests|.*Tests|Pods|Carthage|\.build|DerivedData|Sample[^/]*|Example[^/]*|fastlane|vendor|ThirdParty)/"
+# calls-ios의 테스트 도우미 폴더(SendBirdCallTestHelpers)도 뺀다.
+# source: https://github.com/sendbird/sendbird-calls-ios/blob/master/SendBirdCalls.podspec (Calls SDK 이름)
+# repo 맨 위에 있는 샘플 앱, 개발 도구, 생성 코드. 같은 이름이 SDK 안에도 있어(예: SendbirdChat/Inspection) 맨 위일 때만 뺀다.
+ROOT_SKIP = r"^(SendbirdChatTestHelper|QuickStart|SBUIKitTest-Swift5|SBUSnippetTest|SBUBackwardTest|SBISSUEReproductions|SwiftUITestApp|CustomSampleManager|Inspection|Toolbox|Demos|Utils|TestTools|TestFixtures|XcodeGen|SendBirdCallTestHelpers)/"
+# 생성 코드와 소스째 가져온 외부 라이브러리(Starscream WebSocket). 규칙마다 제외 경로를 바꿔도 늘 뺀다.
+GENERATED_SKIP = r"(^|/)(ProtoBuf|SwiftProtobuf|DemoSupport|Starscream)/|\.pb\.swift$"
+CACHE_DIR = os.environ.get("CRASH_RULES_CACHE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache"))
+# 억제 주석: 규칙 id 목록(쉼표로 구분)과 이유. id 뒤에는 단어 경계가 와야 해서 `INPUT-10 INSTALL`의 INSTALL은 이유다.
+_ID = r"(?:[A-Z]+-[0-9A-Z]+|ALL)\b"
+IGNORE_FULL = re.compile(r"crash-rule:ignore\s+(" + _ID + r"(?:\s*,\s*" + _ID + r")*)(.*)$")
+
+
+def ignore_ids(line):
+    """억제 주석이 끄는 규칙 id 집합과 이유. 주석이 없거나 형식이 틀리면 (None, "")."""
+    m = IGNORE_FULL.search(line)
+    if not m:
+        return None, ""
+    return {x.strip() for x in m.group(1).split(",")}, m.group(2).strip()
+
+
+def load_rules():
+    rules = []
+    cdir = os.path.join(HERE, "checks")
+    for fn in sorted(os.listdir(cdir)):
+        if not fn.endswith(".py") or fn.startswith("_"):
+            continue
+        spec = importlib.util.spec_from_file_location(fn[:-3], os.path.join(cdir, fn))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        for r in getattr(m, "RULES", []):
+            r.setdefault("level", "warning")
+            r.setdefault("context", 0)
+            r["_module"] = fn
+            rules.append(r)
+    lv = os.path.join(HERE, "levels.json")
+    if os.path.exists(lv):
+        over = json.load(open(lv))
+        for r in rules:
+            if r["id"] in over:
+                r["level"] = over[r["id"]]
+    ids = [r["id"] for r in rules]
+    dup = sorted({i for i in ids if ids.count(i) > 1})
+    if dup:
+        sys.exit(f"규칙 id 중복: {dup}")
+    return rules
+
+
+RAW_OPEN = re.compile(r'(#*)("""|")')
+
+
+def strip_comments(lines):
+    """주석과 문자열 리터럴 안의 글자를 공백으로 바꾼 줄 목록. 줄 수와 열 위치는 그대로 둔다.
+
+    문자열 보간 \\( ) 안의 코드는 남긴다. 여러 줄 문자열(\"\"\")과 중첩 블록 주석을 처리한다.
+    raw string(#"..."#, ##"..."##, #\"\"\"...\"\"\"#)은 #의 개수로 끝을 찾는다. 그 안에서는 \\#( )만 보간이고,
+    \\( )나 따옴표 하나는 글자다.
+    """
+    return _lex(lines)[0]
+
+
+def comment_lines(lines):
+    """주석 안의 글자만 남기고 나머지(코드와 문자열)를 공백으로 바꾼 줄 목록. 억제 주석을 읽을 때 쓴다.
+    문자열 안에 `// crash-rule:ignore`라는 글자가 있어도 주석이 아니므로 남지 않는다."""
+    return _lex(lines)[1]
+
+
+def _lex(lines):
+    """(code, comments). code는 strip_comments, comments는 comment_lines의 결과다."""
+    text = "\n".join(lines)
+    out, cm, i, n = [], [], 0, len(text)
+    stack = [["code", 0]]          # ["code", 괄호 깊이(, 보간 표시)] 또는 ["str", 세 따옴표 여부, # 개수]
+    block = 0
+
+    def put(code_part, comment_part=None):
+        out.append(code_part)
+        cm.append(" " * len(code_part) if comment_part is None else comment_part)
+
+    while i < n:
+        c, top = text[i], stack[-1]
+        if c == "\n":
+            if top[0] == "str" and not top[1]:
+                stack.pop()       # 닫히지 않은 한 줄 문자열은 줄 끝에서 끝낸다
+            put(c, c); i += 1; continue
+        if block:
+            if text.startswith("*/", i):
+                block -= 1; put("  ", "*/"); i += 2; continue
+            if text.startswith("/*", i):
+                block += 1; put("  ", "/*"); i += 2; continue
+            put(" ", c); i += 1; continue
+        if top[0] == "str":
+            esc = "\\" + "#" * top[2]
+            if text.startswith(esc + "(", i):
+                put(" " * (len(esc) + 1)); stack.append(["code", 0, True]); i += len(esc) + 1; continue
+            if text.startswith(esc, i) and i + len(esc) < n and text[i + len(esc)] != "\n":
+                put(" " * (len(esc) + 1)); i += len(esc) + 1; continue
+            end = ('"""' if top[1] else '"') + "#" * top[2]
+            if text.startswith(end, i):
+                stack.pop(); put(end.replace("#", " ")); i += len(end); continue
+            put(" "); i += 1; continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            put(" " * (j - i), text[i:j]); i = j; continue
+        if text.startswith("/*", i):
+            block = 1; put("  ", "/*"); i += 2; continue
+        m = RAW_OPEN.match(text, i) if c in '#"' else None
+        if m and (m.group(1) or c == '"'):
+            h, q = len(m.group(1)), m.group(2)
+            stack.append(["str", q == '"""', h]); put(" " * h + q); i = m.end(); continue
+        if len(top) > 2:          # 보간 안의 코드
+            if c == "(":
+                top[1] += 1
+            elif c == ")":
+                if top[1] == 0:
+                    stack.pop(); put(" "); i += 1; continue
+                top[1] -= 1
+        put(c); i += 1
+    return "".join(out).split("\n"), "".join(cm).split("\n")
+
+
+def rule_exts(r):
+    return tuple(r.get("ext", [".swift"]))
+
+
+def iter_files(root, exts=(".swift",)):
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if not d.startswith(".") or d == ".github"]
+        for fn in fns:
+            if fn.endswith(exts):
+                yield os.path.relpath(os.path.join(dp, fn), root)
+
+
+def block_end(code, start):
+    """start 줄(1부터)에서 처음 여는 { 의 짝 } 가 있는 줄 번호. 못 찾으면 None. code는 주석을 지운 줄 목록."""
+    depth, opened = 0, False
+    for i in range(start - 1, len(code)):
+        for ch in code[i]:
+            if ch == "{":
+                depth += 1; opened = True
+            elif ch == "}":
+                depth -= 1
+                if opened and depth == 0:
+                    return i + 1
+    return None
+
+
+FUNC_RE = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|fileprivate|internal|open|override|static|class|final|mutating|nonisolated|convenience|required|@objc|dynamic)\s+)*"
+                     r"(?:func\s+(?P<name>[^\s(<]+)|(?P<init>init)[?!]?\s*[(<]|(?P<deinit>deinit)\b|(?P<sub>subscript)\s*\(|(?:var|let)\s+(?P<prop>\w+)\s*:[^=]*\{\s*$)")
+
+
+def functions(code):
+    """선언 목록 [(이름, 시작 줄, 끝 줄)]. 함수, init, deinit, subscript, 계산 프로퍼티를 찾는다.
+    `return .init()`처럼 선언이 아닌 줄은 줄 맨 앞이 선언 키워드가 아니라서 걸리지 않는다."""
+    out = []
+    for i, l in enumerate(code):
+        m = FUNC_RE.match(l)
+        if not m:
+            continue
+        name = m.group("name") or m.group("init") or m.group("deinit") or m.group("sub") or m.group("prop")
+        # 본문이 없는 선언(프로토콜 요구사항)은 건너뛴다
+        j = i
+        while j < len(code) and j < i + 15 and "{" not in code[j]:
+            if code[j].rstrip().endswith(")") and j + 1 < len(code) and not code[j + 1].strip().startswith(("{", "->", "throws", "async", "where", "rethrows")) and "{" not in code[j + 1]:
+                j = -1; break
+            j += 1
+        if j < 0 or j >= len(code) or "{" not in code[j]:
+            continue
+        end = block_end(code, i + 1)
+        if end:
+            out.append((name, i + 1, end))
+    return out
+
+
+def enclosing_function(code, line, funcs=None):
+    """line(1부터)을 감싸는 가장 안쪽 선언 (이름, 시작, 끝). 없으면 None."""
+    best = None
+    for f in funcs if funcs is not None else functions(code):
+        if f[1] <= line <= f[2] and (best is None or f[1] >= best[1]):
+            best = f
+    return best
+
+
+def _cached_strip(path_abs, text, lines):
+    try:
+        key = hashlib.sha1((STRIP_VERSION + text).encode("utf-8", "ignore")).hexdigest()
+        cp = os.path.join(CACHE_DIR, key[:2], key + ".json")
+        if os.path.exists(cp):
+            return json.load(open(cp))
+        code = strip_comments(lines)
+        os.makedirs(os.path.dirname(cp), exist_ok=True)
+        tmp = cp + f".{os.getpid()}"
+        json.dump(code, open(tmp, "w"))
+        os.replace(tmp, cp)
+        return code
+    except OSError:
+        return strip_comments(lines)
+
+
+STRIP_VERSION = "3"
+
+
+def run_rule(r, path, text, lines, code):
+    hits = []
+    if not path.endswith(rule_exts(r)):
+        return hits
+    if "files" in r and not re.search(r["files"], path):
+        return hits
+    if not r.get("include_tests") and (re.search(r.get("skip_files", DEFAULT_SKIP), path)
+                                       or re.search(ROOT_SKIP, path) or re.search(GENERATED_SKIP, path)):
+        return hits
+    if "check" in r:
+        # check와 regex가 함께 있으면 check를 쓴다. regex는 SwiftLint로 옮길 때만 쓴다(INPUT-09).
+        hits = list(r["check"](path, text, lines, code))
+    elif "regex" in r:
+        rx = re.compile(r["regex"])
+        src = lines if r.get("raw") else code
+        if r.get("multiline"):
+            joined = "\n".join(src)
+            for m in rx.finditer(joined):
+                hits.append((joined.count("\n", 0, m.start()) + 1, r["title"]))
+        else:
+            for i, l in enumerate(src):
+                if rx.search(l):
+                    hits.append((i + 1, r["title"]))
+    if r.get("unless"):
+        ux, c = re.compile(r["unless"]), r["context"]
+        hits = [(n, m) for n, m in hits
+                if not any(ux.search(lines[j]) for j in range(max(0, n - 1 - c), min(len(lines), n + c)))]
+    return hits
+
+
+def directive_lines(path, text, lines):
+    """억제 주석을 읽을 줄 목록. .swift는 주석 안의 글자만 본다. 문자열 안의 같은 글자로는 끄지 못한다.
+    .swift가 아닌 파일(podspec, yml)은 원문 그대로 본다."""
+    if "crash-rule:ignore" not in text:
+        return lines
+    return comment_lines(lines) if path.endswith(".swift") else lines
+
+
+def suppressed(lines, n, rid):
+    """lines는 directive_lines의 결과다."""
+    for j in (n - 1, n - 2):
+        if 0 <= j < len(lines):
+            ids, _ = ignore_ids(lines[j])
+            if ids and (rid in ids or "ALL" in ids):
+                return True
+    return False
+
+
+def diff_lines(root, base, exts=(".swift",), worktree=False):
+    """base에서 갈라진 뒤 바뀐 줄. (added, touched) 두 dict를 돌려준다. 키는 파일, 값은 줄 번호(1부터) 집합.
+
+    added   새로 들어오거나 바뀐 줄.
+    touched added에 지운 자리를 더한 것. 줄만 지운 hunk(+N,0)는 N줄 뒤를 지웠다는 뜻이라 N과 N+1을 넣는다.
+    worktree=True면 커밋하지 않은 변경과 추적하지 않는 새 파일까지 넣는다.
+    """
+    pats = [f"*{e}" for e in exts]
+    if worktree:
+        mb = subprocess.run(["git", "-C", root, "merge-base", base, "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        cmd = ["git", "-C", root, "diff", "-U0", mb, "--"] + pats
+    else:
+        cmd = ["git", "-C", root, "diff", "-U0", f"{base}...HEAD", "--"] + pats
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    added, touched, cur = {}, {}, None
+    for l in out.split("\n"):
+        if l.startswith("+++ "):
+            cur = l[6:] if l.startswith("+++ b/") else None
+            if cur:
+                added.setdefault(cur, set()); touched.setdefault(cur, set())
+        m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", l)
+        if m and cur:
+            s, c = int(m.group(1)), int(m.group(2) or 1)
+            if c:
+                added[cur].update(range(s, s + c)); touched[cur].update(range(s, s + c))
+            else:
+                touched[cur].update((s, s + 1))
+    if worktree:
+        new = subprocess.run(["git", "-C", root, "ls-files", "--others", "--exclude-standard", "--"] + pats,
+                             capture_output=True, text=True, check=True).stdout.split("\n")
+        for f in filter(None, new):
+            try:
+                n = sum(1 for _ in open(os.path.join(root, f), encoding="utf-8", errors="ignore"))
+            except OSError:
+                continue
+            added[f] = set(range(1, n + 1)); touched[f] = set(added[f])
+    return added, touched
+
+
+def scope_filter(root, touched):
+    """diff 모드에서 위반을 볼지 정하는 함수. 걸린 줄이 바뀌었거나, 그 줄을 감싼 함수 안이 바뀌거나 지워졌으면 본다.
+    .swift가 아닌 파일은 파일이 바뀌었으면 모두 본다(ABI-03처럼 파일 전체의 조건을 보는 규칙)."""
+    spans = {}
+
+    def funcs(f):
+        if f not in spans:
+            try:
+                text = open(os.path.join(root, f), encoding="utf-8", errors="ignore").read()
+            except OSError:
+                text = ""
+            lines = text.split("\n")
+            spans[f] = functions(_cached_strip(os.path.join(root, f), text, lines))
+        return spans[f]
+
+    def keep(h):
+        t = touched.get(h["file"])
+        if t is None:
+            return False
+        if not h["file"].endswith(".swift") or h["line"] in t:
+            return True
+        fn = enclosing_function(None, h["line"], funcs(h["file"]))
+        return bool(fn) and any(fn[1] <= x <= fn[2] for x in t)
+    return keep
+
+
+def ignore_hits(root, changed, known):
+    """바뀐 줄에 새로 들어온 억제 주석. 이유가 없거나 모르는 규칙 id면 error."""
+    out = []
+    for f, ls in changed.items():
+        try:
+            lines = open(os.path.join(root, f), encoding="utf-8", errors="ignore").read().split("\n")
+        except OSError:
+            continue
+        notes = directive_lines(f, "\n".join(lines), lines)
+        for n in sorted(ls):
+            if not 0 < n <= len(lines):
+                continue
+            if "crash-rule:ignore" not in notes[n - 1]:
+                continue
+            t = lines[n - 1]
+            ids, reason = ignore_ids(notes[n - 1])
+            unknown = sorted(i for i in (ids or ()) if i != "ALL" and i not in known)
+            if ids and not unknown and len(reason) >= 4:
+                out.append({"rule": "IGNORE-01", "level": "warning", "file": f, "line": n, "text": t,
+                            "message": f"크래시 규칙 {', '.join(sorted(ids))}을 끄는 주석을 새로 넣었습니다. 이유: {reason}"})
+            elif unknown:
+                out.append({"rule": "IGNORE-00", "level": "error", "file": f, "line": n, "text": t,
+                            "message": f"crash-rule:ignore에 없는 규칙 id가 있습니다: {', '.join(unknown)}. scan.py --list로 id를 확인해 주세요."})
+            else:
+                out.append({"rule": "IGNORE-00", "level": "error", "file": f, "line": n, "text": t,
+                            "message": "crash-rule:ignore에는 규칙 id와 이유를 함께 적어야 합니다. 예: // crash-rule:ignore INPUT-10 count가 항상 1 이상"})
+    return out
+
+
+def load_baseline(path):
+    """기준 목록을 지문별 횟수로 읽는다. 예전 형식(지문 문자열 목록)은 지문마다 1번으로 센다."""
+    c = collections.Counter()
+    for e in json.load(open(path)):
+        if isinstance(e, str):
+            c[e] += 1
+        else:
+            c[e["fp"]] += int(e.get("count", 1))
+    return c
+
+
+def baseline_text(hits):
+    """기준 목록 파일 내용. 한 줄에 지문 하나라서 diff에서 어느 규칙과 파일이 늘고 줄었는지 바로 보인다."""
+    by = {}
+    for h in hits:
+        e = by.setdefault(h["fp"], {"fp": h["fp"], "rule": h["rule"], "file": h["file"], "count": 0})
+        e["count"] += 1
+    rows = sorted(by.values(), key=lambda e: (e["file"], e["rule"], e["fp"]))
+    return "[\n" + ",\n".join(json.dumps(e, ensure_ascii=False) for e in rows) + "\n]\n"
+
+
+def subtract_baseline(hits, base, prefer=lambda h: True):
+    """기준 목록의 횟수만큼 지우고 남은 것. 같은 지문이 횟수보다 많으면 늘어난 만큼을 새 위반으로 남긴다.
+    남길 것은 prefer(h)가 참인 것(바뀐 범위 안)부터 고른다."""
+    by = collections.defaultdict(list)
+    for h in hits:
+        by[h["fp"]].append(h)
+    out = []
+    for fp, hs in by.items():
+        extra = len(hs) - base.get(fp, 0)
+        if extra > 0:
+            out += sorted(hs, key=lambda h: (not prefer(h), h["line"]))[:extra]
+    return sorted(out, key=lambda h: (h["file"], h["line"], h["rule"]))
+
+
+def baseline_growth(root, base, path):
+    """base 브랜치의 기준 목록보다 지문이나 횟수가 늘었는지. 새 위반을 기준 목록에 넣어 CI를 통과시키는 것을 막는다."""
+    r = subprocess.run(["git", "-C", root, "show", f"{base}:{path}"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return []          # base에 기준 목록이 없으면 처음 넣는 PR이다
+    tmp = collections.Counter()
+    for e in json.loads(r.stdout):
+        tmp[e if isinstance(e, str) else e["fp"]] += 1 if isinstance(e, str) else int(e.get("count", 1))
+    new = load_baseline(os.path.join(root, path))
+    added = sum(max(0, v - tmp.get(fp, 0)) for fp, v in new.items())
+    if not added:
+        return []
+    return [{"rule": "BASELINE-00", "level": "error", "file": path, "line": 1, "text": "",
+             "message": f"기준 목록에 위반 {added}건이 새로 들어왔습니다. 새 위반은 기준 목록에 넣지 말고 코드를 고치거나 crash-rule:ignore에 이유를 적어 주세요."}]
+
+
+def fingerprint(h):
+    return hashlib.sha1(f'{h["rule"]}|{h["file"]}|{h["text"].strip()}'.encode()).hexdigest()[:16]
+
+
+def scan(root, rules, only_files=None):
+    hits = []
+    exts = tuple(sorted({e for r in rules for e in rule_exts(r)}))
+    if only_files is not None and len(only_files) <= 50:
+        # 파일 몇 개만 볼 때(훅, PR diff)는 저장소 전체를 돌지 않는다
+        paths = sorted(p for p in only_files if p.endswith(exts) and os.path.isfile(os.path.join(root, p)))
+    else:
+        paths = iter_files(root, exts)
+    for path in paths:
+        if only_files is not None and path not in only_files:
+            continue
+        try:
+            text = open(os.path.join(root, path), encoding="utf-8", errors="ignore").read()
+        except OSError:
+            continue
+        lines = text.split("\n")
+        code = _cached_strip(os.path.join(root, path), text, lines) if path.endswith(".swift") else lines
+        notes = directive_lines(path, text, lines)
+        for r in rules:
+            for n, msg in run_rule(r, path, text, lines, code):
+                if suppressed(notes, n, r["id"]):
+                    continue
+                h = {"rule": r["id"], "type": r["type"], "level": r["level"], "file": path, "line": n,
+                     "text": lines[n - 1] if 0 < n <= len(lines) else "", "message": msg}
+                h["fp"] = fingerprint(h)
+                hits.append(h)
+    return hits
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root")
+    ap.add_argument("--diff")
+    ap.add_argument("--baseline")
+    ap.add_argument("--write-baseline")
+    ap.add_argument("--rules", help="쉼표로 구분한 규칙 id나 접두어")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--files", help="쉼표로 구분한 root 기준 상대 경로. 이 파일만 검사")
+    ap.add_argument("--worktree", action="store_true", help="--diff와 함께. 커밋 안 한 변경과 새 파일까지 검사")
+    ap.add_argument("--guard-baseline", help="--diff와 함께. 이 경로의 기준 목록이 base보다 늘었으면 실패")
+    a = ap.parse_args()
+    rules = load_rules()
+    known = {r["id"] for r in rules}
+    if a.rules:
+        want = a.rules.split(",")
+        rules = [r for r in rules if any(r["id"] == w or r["id"].startswith(w) for w in want)]
+    if a.list:
+        for r in rules:
+            print(f'{r["id"]:<12} {r["level"]:<8} {r["title"]}')
+        return
+    exts = tuple(sorted({e for r in rules for e in rule_exts(r)}))
+    added, touched = diff_lines(a.root, a.diff, exts, a.worktree) if a.diff else (None, None)
+    only = set(touched) if touched is not None else None
+    if a.files:
+        want = {os.path.normpath(f) for f in a.files.split(",") if f}
+        only = want if only is None else (only & want)
+    hits = scan(a.root, rules, only)
+    if a.write_baseline:
+        open(a.write_baseline, "w").write(baseline_text(hits))
+        print(f"기준 목록에 {len(hits)}건을 적었습니다: {a.write_baseline}")
+        return
+    keep = scope_filter(a.root, touched) if touched is not None else None
+    if a.baseline:
+        hits = subtract_baseline(hits, load_baseline(a.baseline), keep or (lambda h: True))
+    if keep:
+        hits = [h for h in hits if keep(h)]
+    if added is not None:
+        hits += ignore_hits(a.root, {f: l for f, l in added.items() if f.endswith(".swift")}, known)
+    if a.guard_baseline and a.diff:
+        hits += baseline_growth(a.root, a.diff, a.guard_baseline)
+    if a.json:
+        print(json.dumps(hits, ensure_ascii=False, indent=1))
+    else:
+        for h in hits:
+            # GitHub Actions 주석 형식
+            kind = "error" if h["level"] == "error" else "warning"
+            print(f'::{kind} file={h["file"]},line={h["line"]},title={h["rule"]}::{h["message"]}')
+        print(f"{len(hits)}건", file=sys.stderr)
+    sys.exit(1 if any(h["level"] == "error" for h in hits) else 0)
+
+
+if __name__ == "__main__":
+    main()

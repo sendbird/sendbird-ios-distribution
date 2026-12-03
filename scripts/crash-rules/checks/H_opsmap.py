@@ -1,0 +1,82 @@
+# -*- coding: utf-8 -*-
+# 묶음 H: 원인을 못 찾고 닫았던 지난 크래시를 그 버전 코드와 다시 맞춰 보고 찾은 모양 (opsmap/*.json).
+import re
+
+SKIP = (r"(^|/)(Tests?|UnitTests|IntegrationTests|.*Tests|Pods|Carthage|\.build|DerivedData|Sample[^/]*|Example[^/]*"
+        r"|fastlane|vendor|ThirdParty)/")
+
+FUNC_RE = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:private|fileprivate|internal|public|package|open|override|static|class|final|mutating|nonisolated|@objc)\s+)*(?:func\s+\w+|init\s*[?!]?\s*[(<]|deinit\b)")
+
+
+def _func_span(code, line):
+    """line(0부터)을 감싸는 함수의 (시작, 끝) 줄 번호(0부터). 선언 줄을 위로 찾고 중괄호로 끝을 찾는다."""
+    for s in range(line, -1, -1):
+        if FUNC_RE.match(code[s]):
+            depth, seen = 0, False
+            for j in range(s, len(code)):
+                for c in code[j]:
+                    if c == "{":
+                        depth += 1; seen = True
+                    elif c == "}":
+                        depth -= 1
+                if seen and depth <= 0:
+                    return (s, j) if j >= line else None
+            return None
+    return None
+
+
+CLOSE_RE = re.compile(r"\bsqlite3_close(?:_v2)?\s*\(\s*(?:self\.)?(\w+)\s*\)")
+
+
+def _db_close_keeps_pointer(path, text, lines, code):
+    # sqlite3_close에 저장 프로퍼티(또는 그것을 꺼낸 지역 이름)를 넘기고, 같은 함수에서 그 프로퍼티를 nil로 비우지 않음.
+    # 쿠팡이츠 Sqlite3 크래시(Chat 4.29.2): close()가 포인터를 남겨 다음 clear()가 닫힌 핸들로 prepare를 부름.
+    for i, l in enumerate(code):
+        m = CLOSE_RE.search(l)
+        if not m:
+            continue
+        arg = m.group(1)
+        f = _func_span(code, i)
+        if not f:
+            continue
+        body = code[f[0]:f[1] + 1]
+        prop = None
+        bind = re.search(r"\b(?:guard|if)\s+let\s+" + re.escape(arg) + r"\s*=\s*(?:self\.)?(\w+)\b", "\n".join(body))
+        if bind:
+            prop = bind.group(1)
+        elif re.search(r"\b(?:let|var)\s+" + re.escape(arg) + r"\b", "\n".join(body)):
+            continue                     # 함수 안에서 만든 지역 포인터 (열기 실패 경로)
+        elif re.search(r"^\s*(?:(?:private|fileprivate|internal|public|package)(?:\(set\))?\s+)*var\s+" + re.escape(arg) + r"\b",
+                       "\n".join(code), re.M):
+            prop = arg
+        if not prop:
+            continue
+        joined = "\n".join(body)
+        if re.search(r"(?:self\.)?\b" + re.escape(prop) + r"\s*=\s*nil\b", joined):
+            continue
+        if re.search(r"\bis(?:Closed|Open)\s*=\s*(?:true|false)\b", joined):
+            continue                     # 닫힘 표시를 따로 두고 사용 전에 확인하는 구조
+        yield i + 1, f"sqlite3_close 뒤에 {prop}를 nil로 비우지 않습니다. 다음 사용이 닫힌 핸들로 prepare나 step을 부릅니다"
+
+
+def _logger_formatter_per_call(path, text, lines, code):
+    # 로거 파일에서 함수나 계산 프로퍼티 안에서 DateFormatter()를 만듦. static let 초기화 블록은 통과.
+    # Prasthana 앱 멈춤(Chat 4.19.0): 로그 한 줄마다 DateFormatter를 만들어 초기화 중 메인이 묶임.
+    for i, l in enumerate(code):
+        if "DateFormatter()" not in l:
+            continue
+        head = "\n".join(code[max(0, i - 3):i + 1])
+        if re.search(r"\bstatic\s+(let|var)\b|\blazy\s+var\b", head):
+            continue
+        f = _func_span(code, i)
+        prop = any(re.search(r"\bvar\s+\w+\s*:\s*[\w?]+\s*\{", code[j]) for j in range(max(0, i - 6), i))
+        if f or prop:
+            yield i + 1, "로그 경로에서 DateFormatter를 호출마다 새로 만듭니다. static으로 한 번 만들어 쓰세요"
+
+
+RULES = [
+    {"id": "DB-02", "type": "data", "level": "error", "title": "DB 핸들을 닫은 뒤 저장한 포인터를 nil로 비우지 않음",
+     "check": _db_close_keeps_pointer, "skip_files": SKIP},
+    {"id": "LOCK-09", "type": "lock", "level": "warning", "title": "로그 한 줄마다 DateFormatter를 새로 만듦",
+     "check": _logger_formatter_per_call, "files": r"(^|/)(Logger|Log)[^/]*\.swift$", "skip_files": SKIP},
+]

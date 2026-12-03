@@ -1,0 +1,552 @@
+# -*- coding: utf-8 -*-
+# 묶음 B: 콜백 두 번 호출(twice), 교착과 메인 멈춤(lock), 해제 중인 객체 사용(teardown).
+import re
+
+# 제외 경로는 scan.py 기본값(테스트, repo 맨 위 샘플과 도구 폴더, 생성 코드)을 그대로 쓴다.
+
+CB = r"(?:completion\w*|\w*[Hh]andler\w*|callback\w*|\w*Callback|reply|done|resultBlock)"
+
+
+# ---------------------------------------------------------------- 도우미
+
+def _match_brace(code, li, ci):
+    """code[li][ci] 의 '{' 와 짝인 '}' 의 줄 번호(0부터)를 돌려준다. 못 찾으면 마지막 줄."""
+    depth = 0
+    for j in range(li, len(code)):
+        line = code[j]
+        start = ci if j == li else 0
+        for k in range(start, len(line)):
+            c = line[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return j
+    return len(code) - 1
+
+
+def _first_brace(code, li, ci=0, limit=12):
+    """li 줄 ci 열부터 처음 나오는 '{' 의 (줄, 열). 시그니처가 여러 줄일 때를 위해 limit줄까지 본다."""
+    for j in range(li, min(len(code), li + limit)):
+        k = code[j].find("{", ci if j == li else 0)
+        if k >= 0:
+            return j, k
+    return None
+
+
+FUNC_RE = re.compile(r"\b(func\s+(\w+)|init\s*[?!]?\s*[(<]|deinit\b)")
+
+
+def _functions(code):
+    """(이름, 시작 줄, 본문 '{' 줄, 끝 줄) 목록. 이름은 init/deinit 이면 그 단어."""
+    out = []
+    for i, l in enumerate(code):
+        m = FUNC_RE.search(l)
+        if not m:
+            continue
+        if m.group(2):
+            name = m.group(2)
+        else:
+            name = "deinit" if m.group(1).startswith("deinit") else "init"
+        b = _first_brace(code, i, m.end())
+        if not b:
+            continue
+        # 프로토콜 요구사항처럼 본문이 없는 경우: '{' 보다 먼저 다른 선언이나 '}' 가 나오면 건너뜀
+        if b[0] == i:
+            between = code[i][m.end():b[1]]
+        else:
+            between = "\n".join([code[i][m.end():]] + code[i + 1:b[0]] + [code[b[0]][:b[1]]])
+        if re.search(r"\b(func|init|deinit|var|let|class|struct|enum|protocol|extension|subscript|typealias|associatedtype|case)\b|\}", between):
+            continue
+        out.append((name, i, b[0], _match_brace(code, b[0], b[1])))
+    return out
+
+
+def _sync_blocks(code, kinds=("sync",)):
+    """`<queue>.sync {` 나 `<queue>.sync(flags: ...) {` 블록. (큐 이름, 시작 줄, 끝 줄, 종류) 목록."""
+    rx = re.compile(r"([\w.]*\w)\.(" + "|".join(kinds) + r")\b\s*(\((?:flags|qos|group)[^)]*\))?\s*\{")
+    out = []
+    for i, l in enumerate(code):
+        for m in rx.finditer(l):
+            q = m.group(1)
+            if q.startswith("self."):
+                q = q[5:]
+            if q in ("DispatchQueue.main", "DispatchQueue.global", "main") or q.endswith("global"):
+                continue
+            end = _match_brace(code, i, m.end() - 1)
+            out.append((q, i, end, m.group(2)))
+    return out
+
+
+def _qname(expr):
+    return expr[5:] if expr.startswith("self.") else expr
+
+
+# ---------------------------------------------------------------- TWICE
+
+# DispatchGroup 에서 enter 보다 먼저 나오는 leave (조기 종료 분기에서 enter 없이 leave)
+def _check_leave_before_enter(path, text, lines, code):
+    for name, s, b, e in _functions(code):
+        body = range(b, e + 1)
+        first_enter = {}
+        for j in body:
+            for m in re.finditer(r"([\w.]*\w)\.enter\(\)", code[j]):
+                first_enter.setdefault(_qname(m.group(1)), j)
+        for j in body:
+            for m in re.finditer(r"([\w.]*\w)\.leave\(\)", code[j]):
+                g = _qname(m.group(1))
+                if g in first_enter and j < first_enter[g]:
+                    yield j + 1, f"{g}.leave()가 {g}.enter()보다 먼저 나옴. enter 없이 leave하면 dispatch_group_leave 불균형으로 종료"
+
+
+# 목록에 넣은 handler 를 같은 함수에서 직접 부르고 목록에서는 빼지 않음
+def _check_append_then_call(path, text, lines, code):
+    for name, s, b, e in _functions(code):
+        for j in range(b, e + 1):
+            m = re.search(r"([\w.]*\w)\.append\(\s*(" + CB + r")\s*\)", code[j])
+            if not m:
+                continue
+            lst, h = m.group(1), m.group(2)
+            for k in range(j + 1, e + 1):
+                if re.search(re.escape(lst) + r"\.(remove|removeAll|removeLast|removeFirst|popLast)\b", code[k]) \
+                        or re.search(re.escape(lst) + r"\s*=\s*\[", code[k]):
+                    break
+                if re.search(r"(?<![\w.])" + re.escape(h) + r"\??\s*\(", code[k]):
+                    yield k + 1, f"{h}를 {lst}에 넣은 뒤 직접 부르고 목록에서 빼지 않음. 다음 완료 처리에서 한 번 더 불림"
+                    break
+
+
+# catch 가 completion 을 부르는데, 그 앞에서 completion 을 이미 부르거나 다른 객체에 넘긴 뒤에 throw 할 수 있는 try 가 남음
+def _check_catch_recalls(path, text, lines, code):
+    funcs = _functions(code)
+    for i, l in enumerate(code):
+        m = re.search(r"\}\s*catch\b[^{]*\{", l)
+        if not m:
+            continue
+        end = _match_brace(code, i, l.find("{", m.start() + 1))
+        encl = [f for f in funcs if f[2] <= i <= f[3]]
+        if not encl:
+            continue
+        fs = max(encl, key=lambda f: f[2])[2]
+        # 짝이 되는 do 블록 시작 찾기
+        do_line = None
+        for j in range(i, fs - 1, -1):
+            if re.search(r"(?<![\w.])do\s*\{", code[j]) and _match_brace(code, j, code[j].find("{", code[j].find("do"))) == i:
+                do_line = j
+                break
+        if do_line is None:
+            continue
+        tries = [j for j in range(do_line, i + 1) if re.search(r"\btry\b(?![?!])", code[j])]
+        if not tries:
+            continue
+        last_try = tries[-1]
+        done = False
+        for k in range(i, end + 1):
+            for c in re.finditer(r"(?<![\w.])(" + CB + r")\??\s*\(", code[k]):
+                h = c.group(1)
+                # 앞에서 다른 객체에 넘겼거나(do 앞 포함), do 안에서 마지막 try 보다 먼저 불렀을 때만 본다.
+                # do 밖의 guard-return 분기에서 부른 것은 서로 다른 길이라 뺀다.
+                used = [j for j in range(fs, last_try)
+                        if re.search(r"\w\s*:\s*" + re.escape(h) + r"\s*[,)]", code[j])
+                        or (j >= do_line and re.search(r"(?<![\w.])" + re.escape(h) + r"\??\s*\(", code[j]))]
+                guarded = re.search(r"finishOnce|CompletionGuard|\.once\b|callOnce", "\n".join(code[max(i, k - 2):k + 1]))
+                if used and not guarded:
+                    yield k + 1, f"catch에서 {h}를 부르는데, {used[0] + 1}줄에서 {h}를 이미 부르거나 넘긴 뒤에 {last_try + 1}줄의 try가 throw할 수 있음. 두 번 불림"
+                    done = True
+                    break
+            if done:
+                break
+
+
+# 같은 함수를 다시 부르며 받은 completion 을 그대로 넘김 (재시도마다 guard 가 새로 생김)
+def _check_recursive_completion(path, text, lines, code):
+    for name, s, b, e in _functions(code):
+        if name in ("init", "deinit"):
+            continue
+        sig = " ".join(code[s:b + 1])
+        params = re.findall(r"(\w+)\s*:\s*(?:@escaping\s*)?(?:\(\s*\(|@Sendable|\()", sig)
+        cbs = [p for p in params if re.fullmatch(CB, p)]
+        if not cbs:
+            continue
+        depth = 0
+        for j in range(b, e + 1):
+            d0 = depth
+            depth += code[j].count("{") - code[j].count("}")
+            if j == b:
+                continue
+            if not re.search(r"(?<![\w.])(self\.|Self\.)?" + re.escape(name) + r"\s*\(", code[j]):
+                continue
+            if d0 < 2:
+                continue
+            call = " ".join(code[j:min(e + 1, j + 6)])
+            for h in cbs:
+                if re.search(r":\s*" + re.escape(h) + r"\s*[,)]", call):
+                    yield j + 1, f"{name}가 자기 자신을 다시 부르며 {h}를 그대로 넘김. 앞선 호출의 타이머나 응답도 {h}를 부를 수 있음"
+                    break
+
+
+# ---------------------------------------------------------------- LOCK
+
+def _semaphore_task_lines(code):
+    hit = set()
+    for name, s, b, e in _functions(code):
+        body = code[b:e + 1]
+        if not any("DispatchSemaphore(" in x for x in body):
+            continue
+        if not any(re.search(r"\bTask\s*(\(|\{)", x) for x in body):
+            continue
+        for j in range(b, e + 1):
+            if re.search(r"\.wait\(", code[j]) and not re.search(r"\bawait\b", code[j]):
+                hit.add(j)
+    return hit
+
+
+# DispatchSemaphore 로 Task 완료를 기다림 (협력 스레드 풀이 바쁘면 기다리는 스레드가 멈춤)
+def _check_semaphore_task(path, text, lines, code):
+    for j in sorted(_semaphore_task_lines(code)):
+        yield j + 1, "Task 결과를 semaphore.wait로 기다림. 호출 스레드가 막히고 협력 스레드 풀이 바쁘면 시간 초과"
+
+
+# semaphore 나 DispatchGroup 으로 호출 스레드를 막고 기다림
+def _check_blocking_wait(path, text, lines, code):
+    if path.endswith("SafeDispatchGroup.swift"):  # wait 를 감싼 래퍼 자체
+        return
+    skip = _semaphore_task_lines(code)
+    # 직렬 큐 sync 블록 안에서만 잡는 semaphore 는 큐가 이미 순서를 지켜 기다림이 생기지 않는다
+    for q, s, e, kind in _sync_blocks(code):
+        for j in range(s + 1, e + 1):
+            if re.search(r"[Ss]emaphore\.wait\(\)", code[j]):
+                skip.add(j)
+    for j, l in enumerate(code):
+        if j in skip:
+            continue
+        if re.search(r"(?<!\bfunc )\b\w+\.wait\(\s*(\)|timeout:|wallTimeout:)", l) and not re.search(r"\bawait\b", l):
+            yield j + 1, "호출 스레드를 막고 기다림. 이 스레드가 메인이거나, 기다리는 응답이 같은 큐를 거치면 멈춤"
+
+
+def _same_queue_funcs(code, funcs):
+    """같은 파일에서 본문이 <queue>.sync 를 부르는 함수 이름 -> 큐 이름 집합."""
+    res = {}
+    for name, s, b, e in funcs:
+        if name in ("init", "deinit"):
+            continue
+        depth = 0
+        for j in range(b, e + 1):
+            # 함수 본문 바로 아래(조건문이나 클로저 안이 아닌 곳)의 sync 만 센다
+            line = code[j]
+            for k, c in enumerate(line):
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                if depth == 1 and line.startswith(".sync", k) and k > 0:
+                    m = re.search(r"([\w.]*\w)$", line[:k])
+                    if m:
+                        res.setdefault(name, set()).add(_qname(m.group(1)))
+    return res
+
+
+# 큐 블록 안에서 같은 큐를 sync 로 다시 기다림 (직접 또는 같은 파일 함수를 거쳐)
+def _reentrant_queues(code):
+    """SafeSerialQueue 처럼 같은 큐 안에서 sync 를 다시 불러도 바로 실행하는 큐 이름."""
+    res = set()
+    for l in code:
+        m = re.search(r"\b(?:let|var)\s+(\w+)\s*(?::\s*SafeSerialQueue\b|=\s*SafeSerialQueue\()", l)
+        if m:
+            res.add(m.group(1))
+        m = re.search(r"\bself\.(\w+)\s*=\s*SafeSerialQueue\(", l)
+        if m:
+            res.add(m.group(1))
+    return res
+
+
+def _check_same_queue_reentry(path, text, lines, code):
+    funcs = _functions(code)
+    syncers = _same_queue_funcs(code, funcs)
+    reentrant = _reentrant_queues(code)
+    seen = set()
+    for q, s, e, kind in _sync_blocks(code, ("sync", "async")):
+        if q in reentrant:
+            continue
+        own = [f for f in funcs if f[2] <= s <= f[3]]
+        own_name = max(own, key=lambda f: f[2])[0] if own else None
+        for j in range(s, e + 1):
+            l = code[j][code[j].find(q) + len(q):] if j == s else code[j]
+            if re.search(r"(?<![\w.])(self\.)?" + re.escape(q) + r"\.sync\b", l):
+                if (j, q) not in seen:
+                    seen.add((j, q))
+                    yield j + 1, f"{q}.{kind} 블록 안에서 {q}.sync를 다시 부름. 직렬 큐면 교착"
+                continue
+            for c in re.finditer(r"(?<![\w.])(?:self\.|Self\.)?(\w+)\s*\(", l):
+                fn = c.group(1)
+                if fn == own_name or fn not in syncers or q not in syncers[fn]:
+                    continue
+                if (j, q) not in seen:
+                    seen.add((j, q))
+                    yield j + 1, f"{q}.{kind} 블록 안에서 {fn}()를 부르는데 {fn}이 {q}.sync를 기다림. 직렬 큐면 교착"
+
+
+# sync 블록 안에서 여러 handler 나 바깥 클로저를 반복 실행 (handler 가 같은 큐로 돌아오면 교착)
+def _check_closure_in_sync(path, text, lines, code):
+    funcs = _functions(code)
+    reentrant = _reentrant_queues(code)
+    for q, s, e, kind in _sync_blocks(code):
+        if q in reentrant:
+            continue
+        own = [f for f in funcs if f[2] <= s <= f[3]]
+        params = []
+        if own:
+            name, fs, fb, fe = max(own, key=lambda f: f[2])
+            sig = " ".join(code[fs:fb + 1])
+            params = re.findall(r"(\w+)\s*:\s*(?:@escaping\s*)?(?:@Sendable\s*)?\(+[^)]*\)?\s*(?:throws\s*)?->", sig)
+        for j in range(s + 1, e + 1):
+            if not re.search(r"\.forEach\s*\{|\bfor\s+.+\s+in\s+", " ".join(code[max(s, j - 3):j + 1])):
+                continue
+            names = params + ["\\$0"]
+            for p in names:
+                if re.search(r"(?<![\w.])" + p + r"\??\s*\(", code[j]):
+                    shown = "$0" if p.endswith("$0") else p
+                    yield j + 1, f"{q}.sync 블록 안에서 {shown}를 반복 실행. 실행되는 코드가 {q}를 다시 기다리면 교착"
+                    break
+
+
+# 큐 A 의 sync 블록 안에서 다른 큐 B 를 sync 로 기다림 (다른 곳에서 B 다음 A 순서로 잡으면 교착)
+def _check_nested_other_queue(path, text, lines, code):
+    for q, s, e, kind in _sync_blocks(code):
+        for j in range(s + 1, e + 1):
+            for m in re.finditer(r"([\w.]*\w)\.sync\b", code[j]):
+                o = _qname(m.group(1))
+                if o != q and not o.startswith("DispatchQueue"):
+                    yield j + 1, f"{q}.sync 안에서 {o}.sync를 기다림. 다른 경로가 {o} 다음 {q} 순서로 잡으면 교착"
+
+
+# sync 블록 안에서 다른 모델의 update, DB upsert, delegate 를 부름 (그 안에서 다른 잠금을 잡아 잠금 순서가 엇갈림)
+def _check_call_out_in_sync(path, text, lines, code):
+    for q, s, e, kind in _sync_blocks(code):
+        for j in range(s + 1, e + 1):
+            if re.search(r"\.update\(with:|\bdelegate\??\.\w+\(|\.upsert\(", code[j]):
+                yield j + 1, f"{q}.sync를 잡은 채 다른 객체의 갱신이나 DB 저장을 부름. 그 안에서 다른 큐를 기다리고, 다른 스레드가 반대 순서로 잡으면 교착"
+
+
+# 낮은 QoS 큐나 디스크 작업 큐를 sync 로 기다림 (메인에서 부르면 디스크 작업과 우선순위 역전으로 멈춤)
+def _check_slow_queue_sync(path, text, lines, code):
+    slow = set()
+    for l in code:
+        m = re.search(r"\b(?:let|var)\s+(\w+)\s*=\s*DispatchQueue\(", l)
+        if m and re.search(r"qos:\s*\.(background|utility)", l):
+            slow.add(m.group(1))
+    for j, l in enumerate(code):
+        for m in re.finditer(r"(?:\breturn\s+|=\s*|^\s*)(?:try\s+)?([\w.]*\w)\.sync\b", l):
+            if not re.search(r"\breturn\b|=", l[:m.end()]):
+                # 값을 돌려받지 않는 sync 는 한 줄짜리 식 블록일 때만 (블록 마지막 값을 돌려주는 getter)
+                nxt = code[j + 1:j + 3]
+                if not (re.search(r"->", " ".join(code[max(0, j - 3):j])) and len(nxt) == 2 and nxt[1].strip().startswith("}")):
+                    continue
+            q = _qname(m.group(1)).split(".")[-1]
+            if q in slow or re.fullmatch(r"(disk|file|io)\w*Queue", q):
+                yield j + 1, f"{q}.sync로 디스크 작업이나 낮은 QoS 큐를 기다림. 메인에서 부르면 그 작업이 끝날 때까지 멈춤"
+
+
+# 캐시 조회 함수가 이미지를 바로 돌려주면서 디스크 읽기와 디코드를 동기로 함
+def _check_sync_image_cache_get(path, text, lines, code):
+    for name, s, b, e in _functions(code):
+        sig = " ".join(code[s:b + 1])
+        if not re.search(r"->\s*UIImage\?", sig):
+            continue
+        body = code[b:e + 1]
+        disk = any(re.search(r"diskCache\.get|Data\(contentsOf:|FileManager\.default\.contents", x) for x in body)
+        dec = [j for j in range(b, e + 1) if re.search(r"UIImage\.createImage\(from:|UIImage\(data:", code[j])]
+        if disk and dec:
+            yield dec[0] + 1, "UIImage를 바로 돌려주는 조회 함수가 디스크 읽기와 디코드를 호출 스레드에서 함. 셀 구성 중 메인이 멈춤"
+
+
+# 연결 상태 큐를 sync 로 기다림 (메인에서 부르면 같은 큐의 캐시 초기화가 끝날 때까지 멈춤)
+def _check_connection_queue_sync(path, text, lines, code):
+    for j, l in enumerate(code):
+        if re.search(r"\b(?:self\.)?(?:userConnectionQueue|queue)\.sync\s*(\(|\{)", l):
+            yield j + 1, "연결 상태 큐를 sync로 기다림. 메인에서 부르면 이 큐의 connect, 캐시 초기화가 끝날 때까지 멈춤"
+
+
+# ---------------------------------------------------------------- TEARDOWN
+
+# deinit 안에서 self 를 쓰는 비동기 작업을 예약 (해제가 끝난 뒤 작업이 돈다)
+def _check_deinit_async(path, text, lines, code):
+    for name, s, b, e in _functions(code):
+        if name != "deinit":
+            continue
+        for j in range(b, e + 1):
+            m = re.search(r"\.(async|asyncAfter)\b\s*(\([^{]*)?\{|\bTask(\.detached)?\s*(\([^{]*\))?\s*\{|\.addOperation\s*\{", code[j])
+            if not m:
+                continue
+            k = code[j].find("{", m.start())
+            end = _match_brace(code, j, k)
+            body = code[j][k:] + "\n" + "\n".join(code[j + 1:end + 1])
+            if re.search(r"\bself\b", body):
+                yield j + 1, "deinit 안에서 self를 쓰는 비동기 작업을 예약함. 작업이 도는 시점에 객체는 이미 해제됨"
+
+
+# NWPathMonitor 를 let 프로퍼티로 한 번만 만들고 cancel 뒤에 같은 객체로 다시 start
+def _check_monitor_restart(path, text, lines, code):
+    funcs = _functions(code)
+    inside = set()
+    for _, s, b, e in funcs:
+        inside.update(range(b, e + 1))
+    props = set()
+    for j, l in enumerate(code):
+        if j in inside:
+            continue
+        m = re.search(r"\blet\s+(\w+)\s*(:\s*NWPathMonitor\b|=\s*NWPathMonitor\()", l)
+        if m:
+            props.add(m.group(1))
+    for v in props:
+        cancels = [j for j, l in enumerate(code) if re.search(r"(?<![\w])(self\.)?" + re.escape(v) + r"\??\.cancel\(\)", l)]
+        starts = [j for j, l in enumerate(code) if re.search(r"(?<![\w])(self\.)?" + re.escape(v) + r"\??\.start\(", l)]
+        if cancels and starts:
+            for j in starts:
+                yield j + 1, f"{v}는 let 프로퍼티라 다시 만들 수 없는데 cancel 뒤 같은 객체로 start를 다시 부름. 취소된 NWPathMonitor는 다시 시작되지 않음"
+
+
+# dispose 상태 Bool 을 class 안에서 잠금 없이 바꿈 (actor 안의 상태값은 격리돼 뺀다)
+def _check_dispose_flag(path, text, lines, code):
+    for j, l in enumerate(code):
+        if not re.search(r"(?<![\w.])(self\.)?(isLive|isDisposed)\s*=\s*(true|false)\b", l):
+            continue
+        if re.search(r"\b(var|let)\s+(isLive|isDisposed)\b", l):
+            continue
+        owner = None
+        for k in range(j, -1, -1):
+            m = re.search(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|package|internal|private|fileprivate|open|final)\s+)*(class|actor|struct|extension)\s+\w", code[k])
+            if m:
+                owner = m.group(1)
+                break
+        if owner == "actor":
+            continue
+        yield j + 1, "dispose 상태 Bool을 잠금 없이 바꿈. 다른 큐에서 검사를 지난 작업이 dispose 뒤에도 이어짐"
+
+
+CORE_RE = (r"(?:session|urlSession|sessionManager|webSocketManager|websocketManager|webSocketEngine|websocketEngine|engine"
+           r"|webSocketClient|websocketClient|router|commandRouter|apiClient|httpClient|requestQueue|\w*StatCollector|statCollector"
+           r"|statManager|messageSyncManager|resendManager|connectionManager|userConnectionManager|deviceConnectionManager"
+           r"|database|db)")
+
+
+# init 밖에서 오래 사는 핵심 객체 참조를 새 객체로 바꿔 끼움 (다른 스레드가 옛 객체를 쓰는 중에 해제됨)
+def _check_core_swap(path, text, lines, code):
+    seen = set()
+    for name, s, b, e in _functions(code):
+        if name in ("init", "deinit") or "Test" in name:
+            continue
+        for j in range(b + 1, e + 1):
+            m = re.search(r"^\s*(self\.)?(" + CORE_RE + r")\s*=\s*(?!nil\b)\S", code[j])
+            if not m:
+                continue
+            var = m.group(2)
+            if not m.group(1) and re.search(r"\b(let|var)\s+" + re.escape(var) + r"\b", "\n".join(code[b:j])):
+                continue
+            if not re.search(r"\b(?:let|var)\s+" + re.escape(var) + r"\s*[:=]", text):
+                continue
+            # 처음 한 번만 만드는 경우(nil 일 때만 대입)는 교체가 아니다
+            if re.search(r"\b(if|guard)\s+(self\.)?" + re.escape(var) + r"\s*==\s*nil", "\n".join(code[max(b, j - 3):j])):
+                continue
+            ctx = "\n".join(code[max(b, j - 8):j])
+            if re.search(r"\.lock\(\)|withLock|\.sync\s*(\(flags[^)]*\))?\s*\{", ctx):
+                continue
+            if j in seen:
+                continue
+            seen.add(j)
+            yield j + 1, f"{var}를 init 밖에서 새 객체로 바꿈. 잠금 없이 바꾸거나 옛 객체를 먼저 멈추지 않으면 다른 스레드가 해제 중인 객체를 씀"
+
+
+RULES = [
+    # TWICE ------------------------------------------------------------
+    # TWICE-01 은 정적 규칙을 두지 않는다. withChecked*Continuation 전체를 잡으면 걸린 19곳 중 18곳이
+    # actor 대기자 보관소나 한 번만 불리는 callback 이라 오탐이 95%였다. 리뷰와 agent 규칙으로 본다.
+    # DispatchGroup.leave()가 같은 함수의 enter()보다 먼저 나오는 곳
+    {"id": "TWICE-02", "type": "twice", "level": "error",
+     "title": "DispatchGroup.leave()가 enter()보다 먼저 나옴", "check": _check_leave_before_enter},
+    # handler를 목록에 append한 뒤 직접 부르고 목록에서 빼지 않는 곳
+    {"id": "TWICE-03", "type": "twice", "level": "warning",
+     "title": "목록에 넣은 handler를 직접 부르고 목록에 남김", "check": _check_append_then_call},
+    # catch가 앞에서 이미 넘기거나 부른 completion을 다시 부르는 곳
+    {"id": "TWICE-04", "type": "twice", "level": "warning",
+     "title": "catch에서 이미 넘기거나 부른 completion을 다시 부름", "check": _check_catch_recalls},
+    # 함수가 분기나 callback 안에서 자기 자신을 다시 부르며 completion을 그대로 넘기는 곳
+    {"id": "TWICE-05", "type": "twice", "level": "warning",
+     "title": "재시도가 받은 completion을 자기 자신에게 그대로 넘김", "check": _check_recursive_completion},
+    # LOCK -------------------------------------------------------------
+    # DispatchQueue.main.sync (같은 줄 앞뒤에 isMainThread 확인이 없을 때)
+    {"id": "LOCK-01A", "type": "lock", "level": "error",
+     "title": "DispatchQueue.main.sync. 메인에서 부르면 바로 교착, 다른 큐에서는 메인이 바쁘면 멈춤",
+     "regex": r"\bDispatchQueue\.main\.sync\b", "unless": r"isMainThread", "context": 3},
+    # DispatchSemaphore로 Task 완료를 기다리는 함수
+    {"id": "LOCK-01B", "type": "lock", "level": "error",
+     "title": "semaphore로 Task 완료를 기다림", "check": _check_semaphore_task},
+    # semaphore나 DispatchGroup의 wait로 호출 스레드를 막는 곳
+    {"id": "LOCK-01C", "type": "lock", "level": "warning",
+     "title": "semaphore나 DispatchGroup으로 호출 스레드를 막고 기다림", "check": _check_blocking_wait},
+    # 큐 블록 안에서 같은 큐를 sync로 다시 부르거나, 같은 큐를 sync하는 같은 파일 함수를 부르는 곳
+    {"id": "LOCK-02A", "type": "lock", "level": "warning",
+     "title": "큐 블록 안에서 같은 큐를 sync로 다시 기다림", "check": _check_same_queue_reentry},
+    # sync 블록 안의 반복문에서 바깥 클로저나 handler를 실행하는 곳
+    {"id": "LOCK-02B", "type": "lock", "level": "warning",
+     "title": "sync 블록 안에서 바깥에서 받은 클로저를 실행", "check": _check_closure_in_sync},
+    # 큐 A의 sync 블록 안에서 다른 큐 B를 sync로 기다리는 곳
+    {"id": "LOCK-03A", "type": "lock", "level": "warning",
+     "title": "큐 A의 sync 안에서 다른 큐 B를 sync로 기다림", "check": _check_nested_other_queue},
+    # sync 블록 안에서 update(with:), upsert, delegate를 부르는 곳
+    {"id": "LOCK-03B", "type": "lock", "level": "warning",
+     "title": "sync를 잡은 채 다른 객체의 update, DB upsert, delegate를 부름", "check": _check_call_out_in_sync},
+    # 낮은 QoS 큐나 디스크 작업 큐를 sync로 읽는 곳
+    {"id": "LOCK-04A", "type": "lock", "level": "warning",
+     "title": "디스크 작업 큐나 낮은 QoS 큐를 sync로 기다림", "check": _check_slow_queue_sync},
+    # UIImage?를 바로 돌려주는 함수가 디스크 읽기와 디코드를 함께 하는 곳
+    {"id": "LOCK-04B", "type": "lock", "level": "warning",
+     "title": "UIImage를 바로 돌려주는 캐시 조회가 디스크 읽기와 디코드를 동기로 함", "check": _check_sync_image_cache_get},
+    # copyCGImage로 영상 썸네일을 동기 생성하는 곳 (이미지 다운로드 callback 안은 뺌)
+    {"id": "LOCK-04C", "type": "lock", "level": "warning",
+     "title": "영상 썸네일을 copyCGImage로 동기 생성", "regex": r"\.copyCGImage\(at:",
+     "unless": r"downloadImage\(from:", "context": 14},
+    # Thread.callStackSymbols 사용
+    {"id": "LOCK-05A", "type": "lock", "level": "error",
+     "title": "Thread.callStackSymbols 사용. 호출 스레드에서 수백 ms 동안 심볼을 해석",
+     "regex": r"\bThread\.callStackSymbols\b"},
+    # SCNetworkReachabilityGetFlags 동기 호출
+    {"id": "LOCK-05B", "type": "lock", "level": "warning",
+     "title": "SCNetworkReachabilityGetFlags를 동기로 부름. hostname 대상이면 DNS를 기다림",
+     "regex": r"\bSCNetworkReachabilityGetFlags\("},
+    # TextKit1을 강제하지 않은 UITextView 생성
+    {"id": "LOCK-06", "type": "lock", "level": "warning",
+     "title": "UITextView를 TextKit1 강제 없이 만듦. iOS 16 TextKit2 레이아웃 멈춤",
+     "regex": r"(?<![\w.])UITextView\(\s*(\)|frame:)",
+     "unless": r"usingTextLayoutManager:\s*false|textContainer:|sba_create|layoutManager"},
+    # 연결 관리 파일에서 연결 상태 큐를 sync로 기다리는 곳
+    {"id": "LOCK-05C", "type": "lock", "level": "warning",
+     "files": r"(^|/)(UserConnectionManager|DeviceConnectionManager|WebSocketManager|ConnectionManager)\w*\.swift$",
+     "title": "연결 상태 큐를 sync로 기다림", "check": _check_connection_queue_sync},
+    # TEARDOWN ---------------------------------------------------------
+    # unowned 참조
+    {"id": "TEAR-01", "type": "teardown", "level": "error",
+     "title": "unowned 참조. 대상이 먼저 해제되면 읽는 순간 앱 종료", "regex": r"\bunowned\b"},
+    # deinit에서 self를 쓰는 async, Task, addOperation
+    {"id": "TEAR-02", "type": "teardown", "level": "warning",
+     "title": "deinit 안에서 비동기 작업을 예약", "check": _check_deinit_async},
+    # URLSession.invalidateAndCancel() 호출
+    {"id": "TEAR-03", "type": "teardown", "level": "warning",
+     "title": "URLSession.invalidateAndCancel(). 교체와 취소 순서, 다른 스레드의 사용을 확인",
+     "regex": r"\.invalidateAndCancel\(\)"},
+    # let NWPathMonitor를 cancel한 뒤 같은 객체로 start하는 곳
+    {"id": "TEAR-04", "type": "teardown", "level": "warning",
+     "title": "취소한 NWPathMonitor를 같은 객체로 다시 start", "check": _check_monitor_restart},
+    # init 밖에서 매니저, 엔진, 세션, DB 참조를 잠금 없이 새 객체로 바꾸는 곳
+    {"id": "TEAR-05", "type": "teardown", "level": "warning",
+     "title": "init 밖에서 매니저, 엔진, 세션 참조를 새 객체로 바꿔 끼움", "check": _check_core_swap},
+    # UserDefaults에 KVO observer를 붙이는 곳
+    {"id": "TEAR-06", "type": "teardown", "level": "error",
+     "title": "UserDefaults에 KVO를 붙임. 떼지 않은 채 해제되면 접근 중 종료",
+     "regex": r"UserDefaults[\w.()]*\.(addObserver\(|observe\()|\bdefaults\.addObserver\("},
+    # class 안에서 isLive, isDisposed를 잠금 없이 바꾸는 곳
+    {"id": "TEAR-07", "type": "teardown", "level": "warning",
+     "title": "dispose 상태 Bool을 잠금 없이 바꿈. 검사와 작업 사이에 dispose가 끼어듦",
+     "check": _check_dispose_flag},
+]

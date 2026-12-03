@@ -1,0 +1,140 @@
+# -*- coding: utf-8 -*-
+# 묶음 G-B: 11/16~17 재검수에서 UIKit과 MarkdownUI에 나온 새 모양(VIEW-).
+import re
+
+from sdk_paths import SDK  # 배포되는 SDK 소스 폴더 목록
+SKIP = (r"(^|/)(Tests?|UnitTests|IntegrationTests|.*Tests|Pods|Carthage|\.build|DerivedData|Sample[^/]*|Example[^/]*"
+        r"|fastlane|vendor|ThirdParty|SwiftProtobuf|ProtobufSupport|ProtoBuf/Source)/|\.pb\.swift$|TestHelper")
+
+FUNC_RE = re.compile(r"\bfunc\s+(\w+)\s*[(<]")
+
+
+def _body_end(code, i):
+    # i번 줄에서 시작하는 선언의 본문이 끝나는 줄 번호(0부터). 여는 중괄호가 없으면 i.
+    depth, opened = 0, False
+    for j in range(i, len(code)):
+        depth += code[j].count("{") - code[j].count("}")
+        opened = opened or "{" in code[j]
+        if opened and depth <= 0:
+            return j
+    return len(code) - 1
+
+
+def _func_start(code, i):
+    # i번 줄을 감싸는 가장 가까운 func 선언 줄. 없으면 0.
+    for j in range(i, -1, -1):
+        if FUNC_RE.search(code[j]) and _body_end(code, j) >= i:
+            return j
+    return 0
+
+
+def _nsstring_range_unchecked(path, text, lines, code):
+    # (x as NSString).range(of:)는 못 찾으면 location이 NSNotFound인 범위를 돌려준다.
+    # 그 값을 확인 없이 replaceCharacters나 attribute에 넣으면 NSRangeException으로 종료한다. 확인은 unless(앞뒤 8줄)가 본다.
+    for i, l in enumerate(code):
+        if re.search(r"\bas\s+NSString\s*\)\s*\.range\(\s*(of:)?", l):
+            yield i + 1, "NSString.range(of:) 결과를 NSNotFound 확인 없이 씀"
+        elif re.search(r"\bas\s+NSString\s*\)\s*$", l) and i + 1 < len(code) \
+                and re.match(r"\s*\.range\(\s*(of:)?", code[i + 1]):
+            yield i + 1, "NSString.range(of:) 결과를 NSNotFound 확인 없이 씀"
+
+
+def _image_context_from_input_size(path, text, lines, code):
+    # 받은 이미지의 크기로 UIGraphicsBeginImageContext를 열면, 크기가 0인 이미지 하나로 iOS 17 이상에서 assert가 난다.
+    for i, l in enumerate(code):
+        if re.search(r"\bUIGraphicsBeginImageContext(WithOptions)?\(\s*(self|image|img|source\w*)\.size\b", l):
+            yield i + 1, "받은 이미지 크기로 UIGraphicsBeginImageContext를 염. 크기 0이면 iOS 17 이상에서 종료"
+
+
+def _collection_replaced_without_dispose(path, text, lines, code):
+    # 메시지, 알림, 채널 컬렉션을 새로 만들어 같은 프로퍼티에 넣으면서 이전 것을 dispose하지 않으면,
+    # 이전 컬렉션의 늦은 결과와 이벤트가 delegate(self)로 와 새 목록을 덮는다.
+    for i, l in enumerate(code):
+        m = re.search(r"\bself\.(\w*[cC]ollection)\s*=\s*(SendbirdChat\.)?create\w*Collection\(", l)
+        if not m:
+            continue
+        prop = re.escape(m.group(1))
+        start = _func_start(code, i)
+        before = "\n".join(code[start:i])
+        if re.search(prop + r"\s*(\?|!)?\.dispose\(\)|" + prop + r"\s*==\s*nil|" + prop + r"\s*=\s*nil\b", before):
+            continue
+        yield i + 1, "이전 컬렉션을 dispose하지 않고 새 컬렉션으로 바꿈. 늦은 결과가 새 목록을 덮음"
+
+
+def _private_kvc_on_view(path, text, lines, code):
+    # UIKit 뷰의 비공개 키(searchField, cancelButton, _로 시작하는 키)를 KVC로 읽으면, OS가 키를 없애는 날 NSUnknownKeyException으로 종료한다.
+    for i, l in enumerate(code):
+        if not re.search(r"\.(value|setValue)\(\s*(\w+\s*,\s*)?forKey:", l):
+            continue
+        raw = lines[i] if i < len(lines) else ""
+        if re.search(r"\b\w*([sS]earchBar|[tT]extField|[nN]avigationBar|[tT]abBar|[tT]oolbar|[aA]lert\w*|[pP]icker\w*|View|Button)"
+                     r"\s*\.(value|setValue)\(\s*(\w+\s*,\s*)?forKey:\s*\"(searchField|cancelButton|_\w+|placeholderLabel|backgroundView"
+                     r"|attributedTitle|attributedMessage|contentViewController|textColor|titleTextColor)\"", raw):
+            yield i + 1, "UIKit 비공개 키를 KVC로 읽음. 키가 사라지면 NSUnknownKeyException"
+
+
+def _calls(code, a, b, name):
+    rx = re.compile(r"(\bself\??\.|(^|[^\.\w]))" + re.escape(name) + r"\(")
+    return [j for j in range(a, b + 1) if rx.search(code[j]) and not FUNC_RE.search(code[j])]
+
+
+def _try_lock_then_recurse(path, text, lines, code):
+    # guard lock.try() else { return }로 잠금을 잡은 함수 A가, 잠금을 쥔 채 A 자신이나 A가 부르는 같은 파일의 함수(응답 처리 함수)를
+    # 거쳐 A를 다시 부르면, 두 번째 try가 실패해 그냥 돌아가고 잠금은 영영 풀리지 않는다. 바로 앞 3줄에서 unlock하면 통과.
+    funcs = {}
+    for i, l in enumerate(code):
+        m = FUNC_RE.search(l)
+        if m and m.group(1) not in funcs:
+            funcs[m.group(1)] = (i, _body_end(code, i))
+    for name, (s, e) in funcs.items():
+        lock = None
+        for j in range(s + 1, e + 1):
+            lm = re.search(r"\bguard\s+(self\.)?(\w+)\.try\(\)\s*else", code[j])
+            if lm:
+                lock, lock_line = lm.group(2), j
+                break
+        if not lock:
+            continue
+        # A에서 닿는 같은 파일 함수(세 단계까지)
+        reach, frontier = {name}, [name]
+        for _ in range(3):
+            nxt = []
+            for f in frontier:
+                fs, fe = funcs[f]
+                for g in funcs:
+                    if g not in reach and _calls(code, fs + 1, fe, g):
+                        reach.add(g)
+                        nxt.append(g)
+            frontier = nxt
+        for f in sorted(reach):
+            fs, fe = funcs[f]
+            start = lock_line + 1 if f == name else fs + 1
+            for j in _calls(code, start, fe, name):
+                if any(re.search(r"\b" + re.escape(lock) + r"\.unlock\(\)", code[k]) for k in range(max(0, j - 3), j)):
+                    continue
+                yield j + 1, f"{lock}.try()로 잡은 잠금을 쥔 채 {name}()를 다시 부름. 두 번째 try가 실패해 잠금이 풀리지 않음"
+
+
+RULES = [
+    # VIEW-02: NSString.range(of:) 결과를 NSNotFound 확인 없이 범위로 씀
+    {"id": "VIEW-02", "type": "input", "level": "warning", "title": "NSString.range(of:) 결과를 NSNotFound 확인 없이 씀",
+     "files": SDK, "skip_files": SKIP, "check": _nsstring_range_unchecked,
+     "unless": r"NSNotFound|\.location\s*(<|>=?)\s*|NSMaxRange\([^)]*\)\s*<=", "context": 8},
+    # VIEW-04: cmark 같은 C 의존성을 빌드하는 설정에 NDEBUG가 없어 배포 빌드에 assert가 살아 있음
+    {"id": "VIEW-04", "type": "abi", "level": "warning", "title": "C 의존성 빌드 설정에 NDEBUG가 없어 배포 빌드에 assert가 남음",
+     "ext": [".yml", ".podspec", ".xcconfig"], "files": r"(^|/)(binary-frameworks|project)\.yml$|\.podspec$|\.xcconfig$",
+     "raw": True, "regex": r"GCC_PREPROCESSOR_DEFINITIONS.*\bCMARK", "unless": r"NDEBUG"},
+    # VIEW-05: 받은 이미지 크기로 UIGraphicsBeginImageContext를 염. 크기 0이면 iOS 17 이상에서 assert
+    {"id": "VIEW-05", "type": "input", "level": "warning", "title": "받은 이미지 크기로 UIGraphicsBeginImageContext를 염",
+     "files": SDK, "skip_files": SKIP, "check": _image_context_from_input_size,
+     "unless": r"(width|height)\s*>\s*0|\.isEmpty|<=\s*0|== \.zero", "context": 4},
+    # VIEW-06: 컬렉션을 새로 만들어 넣으면서 이전 컬렉션을 dispose하지 않음
+    {"id": "VIEW-06", "type": "teardown", "level": "warning", "title": "이전 컬렉션을 dispose하지 않고 새 컬렉션으로 바꿈",
+     "files": SDK, "skip_files": SKIP, "check": _collection_replaced_without_dispose},
+    # VIEW-07: UIKit 뷰의 비공개 키를 KVC로 읽음
+    {"id": "VIEW-07", "type": "abi", "level": "warning", "title": "UIKit 비공개 키를 KVC로 읽음",
+     "files": SDK, "skip_files": SKIP, "check": _private_kvc_on_view},
+    # VIEW-08: lock.try()로 잡은 함수가 잠금을 쥔 채 자기 자신을 다시 부름
+    {"id": "VIEW-08", "type": "lock", "level": "error", "title": "try()로 잡은 잠금을 쥔 채 같은 함수를 다시 부름",
+     "files": SDK, "skip_files": SKIP, "check": _try_lock_then_recurse},
+]

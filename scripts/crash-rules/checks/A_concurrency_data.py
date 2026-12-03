@@ -1,0 +1,650 @@
+# -*- coding: utf-8 -*-
+# 묶음 A: 모델 필드 동시 접근(field), 공유 상태 동시 접근(shared), Safe 컬렉션 잠금 누락(new:unsafe-collection).
+import re
+
+# ---------------------------------------------------------------------------
+# 공통 도우미
+# ---------------------------------------------------------------------------
+
+# 이 코드베이스에서 프로퍼티를 지키는 래퍼 이름
+WRAP = r"@(Atomic|InternalAtomic|SBUAtomic|SBAAtomic|MainActor|UserDefault|CodableUserDefault)\b"
+# 블록 앞에 오면 그 블록 안은 잠금이나 직렬 큐 안이라고 보는 호출
+SYNC_OPEN = re.compile(
+    r"(\.sync\b|\bsync\s*\(|\.blockingAsync\b|\.withLock\b|\bwithLock\b|\bwithFieldLock\b|\.atomicMutate\b|\batomicMutate\b"
+    r"|\.mutate\s*\(|\.performAndWait\b|flags:\s*\.barrier|\bMainActor\.run\b|\bMainActor\.assumeIsolated\b"
+    r"|\bDispatchQueue\.main\.(a?sync)\b|[qQ]ueue\w*\s*\??\.(async|addOperation)\b)[^{]*$")
+TYPE_OPEN = re.compile(r"\b(class|struct|enum|extension|actor|protocol)\b[^{]*$")
+FUNC_OPEN = re.compile(r"(\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bdeinit\b|\bsubscript\b|\bget\b|\bset\b|\bdidSet\b|\bwillSet\b|\bvar\b[^=]*:)[^{]*$")
+CTRL_OPEN = re.compile(r"^\s*(\}\s*)?(if|guard|for|while|switch|else|do|catch|repeat|defer|case|default)\b")
+LOCK_CALL = re.compile(r"\b\w*([lL]ock|[mM]utex)\w*\.lock\(\)")
+UNLOCK_CALL = re.compile(r"\.unlock\(\)")
+VALUE_TYPES = {"Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+               "Bool", "Double", "Float", "CGFloat", "TimeInterval", "NSInteger", "CFTimeInterval",
+               "NSRange", "CGRect", "CGSize", "CGPoint", "Date"}
+
+
+class Blocks:
+    """줄마다 열린 블록 종류를 추적한다. code는 주석과 문자열을 지운 줄 목록."""
+
+    def __init__(self, code):
+        self.code = code
+        self.start = []    # 줄 시작 시점의 스택 사본
+        self.events = []   # 줄 안의 (열, "push", kind) / (열, "pop")
+        self.locked = []   # 줄이 lock()과 unlock() 사이인지
+        stack, lock_depths = [], []
+        prev = ""
+        for i, line in enumerate(code):
+            self.start.append(list(stack))
+            ev = []
+            if LOCK_CALL.search(line):
+                lock_depths.append(len(stack))
+            self.locked.append(bool(lock_depths))
+            for c, ch in enumerate(line):
+                if ch == "{":
+                    head = line[:c]
+                    if not head.strip():
+                        head = prev
+                    # 여러 줄에 걸친 func, init 선언은 닫는 괄호 줄에서 { 가 열린다. 선언 첫 줄을 찾아 본다.
+                    if re.match(r"^\s*\)\s*((async|throws|rethrows)\s*)*(->[^{]*|where[^{]*)?$", head):
+                        for k in range(i - 1, max(-1, i - 40), -1):
+                            if re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bsubscript\b", code[k]):
+                                head = code[k].split("{")[0]
+                                break
+                    kind = self._kind(head, stack, prev if head is not prev else "")
+                    stack.append(kind)
+                    ev.append((c, "push", kind))
+                elif ch == "}":
+                    if stack:
+                        stack.pop()
+                    ev.append((c, "pop", None))
+                    while lock_depths and lock_depths[-1] > len(stack):
+                        lock_depths.pop()
+            # 분기 안의 unlock()은 그 분기만 끝낸다. lock()과 같은 깊이의 unlock()만 잠금 구간을 닫는다.
+            if UNLOCK_CALL.search(line) and "defer" not in line and lock_depths and len(stack) <= lock_depths[-1]:
+                lock_depths.pop()
+            self.events.append(ev)
+            if line.strip():
+                prev = line
+
+    @staticmethod
+    def _kind(head, stack, prev=""):
+        if SYNC_OPEN.search(head) and not re.search(r"\.global\s*\([^{]*$", head):
+            return "sync"
+        if TYPE_OPEN.search(head) and not re.search(r"\bin\s*$", head):
+            if re.search(r"@MainActor", head) or re.match(r"\s*@MainActor\s*$", prev):
+                return "type_main"
+            if re.search(r"\bactor\b", head):
+                return "type_actor"
+            return "type"
+        if CTRL_OPEN.search(head):
+            return "ctrl"
+        if FUNC_OPEN.search(head) and not re.search(r"\bin\s*$", head):
+            if re.search(r"@MainActor|@\w+Actor\b", head) or re.match(r"\s*@(MainActor|\w+Actor)\s*$", prev):
+                return "func_actor"
+            if re.search(r"\binit\s*[?!]?\s*(<[^>]*>)?\s*\(", head):
+                return "init"
+            return "func"
+        return "closure"
+
+    def stack_at(self, i, col):
+        st = list(self.start[i])
+        for c, op, kind in self.events[i]:
+            if c >= col:
+                break
+            if op == "push":
+                st.append(kind)
+            elif st:
+                st.pop()
+        return st
+
+    def protected(self, i, col=None):
+        if col is None:
+            col = len(self.code[i])
+        st = self.stack_at(i, col)
+        if self.locked[i]:
+            return True
+        # 함수에만 붙은 actor 표시는 보호로 치지 않는다. 그 함수가 고치는 필드를 actor 밖에서 읽을 수 있다(DeskTicket.update).
+        return any(k in ("sync", "type_main", "type_actor") for k in st)
+
+    def in_init(self, i, col=0):
+        return "init" in self.stack_at(i, col)
+
+    def in_closure(self, i, col=0):
+        return "closure" in self.stack_at(i, col)
+
+    def depth(self, i):
+        return len(self.start[i])
+
+    def member_level(self, i):
+        st = self.start[i]
+        return bool(st) and st[-1] in ("type", "type_main", "type_actor")
+
+
+def _prev_attr(lines, i):
+    """선언 줄과 바로 윗줄의 attribute 문자열."""
+    s = lines[i]
+    if i > 0:
+        s = lines[i - 1] + " " + s
+    return s
+
+
+DECL_RE = re.compile(r"^\s*(?:@[\w()., ]+\s+)*(?:(?:public|private|fileprivate|internal|open|package|final|override|weak|unowned|static|class|lazy|nonisolated(?:\(unsafe\))?|private\(set\)|fileprivate\(set\)|internal\(set\)|public\(set\)|@_spi\(\w+\))\s+)*var\s+(\w+)\s*(?::\s*([^={]+?))?\s*(=\s*(.+))?$")
+
+
+def local_value_enums(code):
+    """같은 파일에서 raw 값을 가진 enum 이름 (연관 값이 없어 단어 크기 값으로 다룸)."""
+    return {m.group(1) for l in code for m in [re.search(r"\benum\s+(\w+)\s*:\s*(Int|UInt|String|Int64|Int32)\b", l)] if m}
+
+
+def stored_vars(lines, code, blocks):
+    """타입 본문에 바로 선언된 저장 var 목록: {이름: (줄, 타입 문자열, 보호 여부, 원문)}.
+    weak 참조와 같은 파일의 raw 값 enum은 보호된 것으로 친다."""
+    out = {}
+    enums = local_value_enums(code)
+    for i, l in enumerate(code):
+        if "var " not in l or not blocks.member_level(i):
+            continue
+        if "{" in l and not re.search(r"=\s*.*\{", l):
+            continue  # 계산 프로퍼티
+        m = DECL_RE.match(l)
+        if not m:
+            continue
+        name, typ, init = m.group(1), (m.group(2) or "").strip(), (m.group(4) or "")
+        if "static " in l or "class var" in l:
+            continue
+        attr = _prev_attr(lines, i)
+        prot = bool(re.search(WRAP, attr)) or "nonisolated(unsafe)" in l or re.search(r"\bweak\b", l) is not None \
+            or (typ or "").strip().rstrip("?!") in enums
+        out.setdefault(name, (i, typ or init, prot, lines[i]))
+    return out
+
+
+def is_value_type(typ):
+    t = typ.strip().rstrip("?!").strip()
+    m = re.match(r"^([A-Z]\w*)\s*\(", t)
+    if m:
+        t = m.group(1)  # 타입 없이 초기값으로 선언한 경우 (var x = NSRange(...))
+    # 연관 값 없는 enum으로 쓰는 이름 (상태, 옵션, 역할 등). 단어 크기 값이라 동시에 써도 해제된 메모리를 읽지 않는다.
+    if re.fullmatch(r"\w*(State|Option|Role|Type|Preference|Status|Level|Kind|Mode|Policy|Order)", t):
+        return True
+    return t in VALUE_TYPES or re.fullmatch(r"(\d+|true|false|\d+\.\d+|-?\d+)", t) is not None
+
+
+def body_end(code, blocks, i):
+    d0 = blocks.depth(i)
+    j = i + 1
+    while j < len(code) and blocks.depth(j) > d0:
+        j += 1
+    return j
+
+
+# ---------------------------------------------------------------------------
+# FIELD: 모델 필드 동시 접근
+# ---------------------------------------------------------------------------
+
+# FIELD-01: chat 채널 객체(나 그것을 담은 값)를 로그에 통째로 보간함 (BaseChannel.description이 채널 전체를 인코딩)
+LOG_CALL = re.compile(r"\b(Log|Logger|SBULog|SBALog|logger)\s*\.\s*(verbose|debug|info|warning|warn|error)\s*\(")
+# description이 toDictionary()로 인코딩되는 것은 BaseChannel 계열뿐이다. 메시지와 리액션은 NSObject 기본값이나 짧은 요약이라 뺀다.
+MODEL_INTERP = re.compile(
+    r"\\\(\s*(?:String\(describing:\s*)?(?:self\.)?"
+    r"(\w*(?:[cC]hannel|[cC]hannels|[qQ]ueueResult|[cC]onversation|[cC]onversations|[eE]vent|[cC]ommand)|pendings|faileds|data)"
+    r"\s*\??\s*(?:\.(?:description|debugDescription)\s*)?(?:\?\?\s*\"[^\"]*\"\s*)?\)?\s*\)")
+
+
+def _check_log_model(path, text, lines, code):
+    # chat 모델을 쓰는 코드와 auth를 본다. auth는 BaseChannel이 없지만 chat의 command가 채널을 담아 auth의 EventDispatcher를 지난다
+    # (쿠팡 2026-11-02: EventDispatcher의 `\(command)` 로그가 GroupChannel.encode에서 종료). v2는 chat 모델을 쓰지 않는다.
+    is_auth = path.startswith("Sources/SendbirdAuth/")
+    if not (path.startswith("SendbirdChat/") or is_auth or "import SendbirdChatSDK" in text):
+        return
+    for i, l in enumerate(lines):
+        if not code[i].strip() or not LOG_CALL.search(code[i]):
+            continue
+        seg = l
+        k = i
+        # 여러 줄에 걸친 로그 호출은 닫는 괄호까지 붙여 본다
+        while seg.count("(") > seg.count(")") and k + 1 < len(lines) and k - i < 6:
+            k += 1
+            seg += lines[k]
+        for m in MODEL_INTERP.finditer(seg):
+            name = m.group(1)
+            if name == "data" and "describing" not in m.group(0):
+                continue
+            # chat 안의 이벤트 값(ReadStatusEvent, ReactionEvent)은 채널을 담지 않는다. v1과 UIKit의 화면 이벤트만 본다.
+            if re.search(r"[eE]vent$", name) and (path.startswith("SendbirdChat/") or name != "event"):
+                continue
+            # chat 안의 command는 WS에서 새로 decode한 값이라 채널을 담지 않는다 (2026-11-04 판정, GroupChannelManager+EventReceiver)
+            if re.search(r"[cC]ommand$", name) and path.startswith("SendbirdChat/"):
+                continue
+            # auth에는 채널이 없으므로 command 계열 보간만 본다
+            if is_auth and not re.search(r"[cC]ommand$", name):
+                continue
+            yield i + 1, f"로그 보간 {name}의 description이 채널 전체를 인코딩할 수 있습니다"
+            break
+
+
+# FIELD-06: 캐시에서 꺼낸 인스턴스를 같은 인스턴스 검사 없이 update(with:)로 갱신함
+# GroupChannelManager.upsert(2025-04)와 SimpleCacheStorage(4.39.9)에는 `===`/`!==` 검사가 있고 FeedChannelManager.upsert에는 없다 (2026-11-04 확인).
+# 넘어온 값이 캐시 인스턴스 자신이면 update(with:)가 자기 참조 필드를 다시 넣는 사이 다른 스레드가 읽는다 (쿠팡 2026-07, 18건).
+SELF_UPDATE = re.compile(r"\b(cached\w*|existing\w*)\??\.(updatedChannel|update)\s*\(\s*with:\s*(\w+)")
+
+
+def _check_self_update(path, text, lines, code):
+    if not path.startswith("SendbirdChat/"):
+        return
+    for i, c in enumerate(code):
+        m = SELF_UPDATE.search(c)
+        if not m:
+            continue
+        a, b = m.group(1), m.group(3)
+        near = " ".join(code[max(0, i - 4):i + 1])
+        if re.search(rf"\b{a}\s*[!=]==\s*{b}\b|\b{b}\s*[!=]==\s*{a}\b", near):
+            continue
+        yield i + 1, f"{a}와 {b}가 같은 인스턴스인지 확인하지 않고 갱신합니다. 같으면 자기 필드를 다시 넣는 사이 다른 스레드가 읽습니다."
+
+
+# FIELD-02: update(with:)나 apply 계열 함수가 잠금 없는 참조형 저장 필드를 바꿔 끼움
+UPDATE_FUNC = r"\bfunc\s+(update\w*|merge\w*|apply\w*)\s*(<[^>]*>)?\s*\("
+
+
+def _check_update_unprotected(path, text, lines, code):
+    b = Blocks(code)
+    sv = stored_vars(lines, code, b)
+    if not sv:
+        return
+    for i, l in enumerate(code):
+        if not re.search(UPDATE_FUNC, l) or re.search(r"\bmutating\b", l):
+            continue  # struct의 mutating 함수는 값 사본을 고친다. 보호는 그 struct를 든 프로퍼티 몫이다.
+        end = body_end(code, b, i)
+        for j in range(i + 1, min(end, len(code))):
+            for m in re.finditer(r"(?:^|[^\w.$])(?:self\.)?(\w+)\s*(=|\+=|-=)(?!=)", code[j]):
+                name = m.group(1)
+                if name not in sv:
+                    continue
+                _, typ, prot, _ = sv[name]
+                if prot or is_value_type(typ):
+                    continue
+                if b.protected(j, m.start(1)):
+                    continue
+                if re.search(r"\b(let|var|case)\s+$", code[j][:m.start(1)]):
+                    continue
+                # chat#1811처럼 값이 다를 때만 바꾸는 대입은 뺀다
+                if any(re.search(r"\b" + name + r"\s*!=", code[k]) for k in range(max(i, j - 2), j)):
+                    continue
+                yield j + 1, f"update 계열 함수가 잠금 없는 필드 {name}을 바꿔 끼웁니다"
+
+
+# FIELD-03: 컬렉션에서 꺼낸 캐시 객체의 필드를 그 자리에서 바꿈 (dict[key]?.field = value)
+FIELD_THROUGH_SUBSCRIPT = re.compile(r"\b(\w+)(\.\w+)*\[[^\]]+\]\?\.\w+\s*(=|\+=|-=)(?!=)\s*(.*)$")
+
+
+def _check_field_through_subscript(path, text, lines, code):
+    for i, l in enumerate(code):
+        m = FIELD_THROUGH_SUBSCRIPT.search(l)
+        if not m:
+            continue
+        rhs = m.group(4).strip()
+        # Bool, 숫자 대입은 단어 크기라 해제된 메모리를 읽지 않는다
+        if re.fullmatch(r"(true|false|-?\d+(\.\d+)?)", rhs):
+            continue
+        base = m.group(1)
+        # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다
+        if any(re.search(r"\bvar\s+" + base + r"\b", code[k]) for k in range(max(0, i - 30), i)):
+            continue
+        yield i + 1, "컬렉션에서 꺼낸 캐시 객체의 필드를 잠금 없이 바꿉니다"
+
+
+# FIELD-04: 직렬 큐 블록 안에서 Task를 만들어, 큐가 지키는 순서가 Task 생성 순서뿐임
+def _check_queue_task(path, text, lines, code):
+    for i, l in enumerate(code):
+        if not re.search(r"\.async\s*(\([^)]*\))?\s*\{\s*$|\.async\s*(\([^)]*\))?\s*\{\s*(\[[^\]]*\]\s*in\s*)?Task\s*(\{|\()", l):
+            continue
+        if re.search(r"DispatchQueue\.main\.async|\.main\.async", l):
+            continue
+        if re.search(r"Task\s*(\{|\()", l.split(".async", 1)[1]):
+            yield i + 1, "큐 블록 안에서 Task를 만들어 직렬화가 깨집니다"
+            continue
+        j = i + 1
+        while j < len(code) and not code[j].strip():
+            j += 1
+        if j < len(code) and re.match(r"\s*Task\s*(\{|\(|\.detached)", code[j]):
+            yield j + 1, "큐 블록 안에서 Task를 만들어 직렬화가 깨집니다"
+
+
+# FIELD-05: 다른 모듈이 소유한 chat 모델의 문자열 필드를 읽어 자기 프로퍼티나 키로 씀 (ai-agent, uikit)
+FOREIGN_FIELD = r"\bself\.channel\s*\??\s*\.\s*channelURL\b|\bself\.\w+\s*=\s*(self\.)?\w*[cC]hannel\s*\??\s*\.\s*channelURL\b"
+
+
+# FIELD-07: 일부 필드를 이미 잠금으로 지키는 모델 클래스에 잠금 없는 참조형 필드가 남음
+MODEL_FILES = r"^(SendbirdChat/(Message|User|Channel/Model)/|Sources/SendbirdAuth/Common/Model/|AIAgent/Desk/DeskTicket)(?!.*Params)"
+
+
+def _check_mixed_model(path, text, lines, code):
+    if not re.search(r"@Atomic|@InternalAtomic|SafeDictionary|withFieldLock|fieldLock|NSLock\(\)", text):
+        return
+    if not re.search(r"\bclass\s+\w+", text):
+        return
+    b = Blocks(code)
+    sv = stored_vars(lines, code, b)
+    for n, (i, typ, prot, raw) in sorted(sv.items(), key=lambda kv: kv[1][0]):
+        if prot or is_value_type(typ) or not typ:
+            continue
+        if re.search(r"\b(weak|unowned)\b|\blazy\b", code[i]):
+            continue
+        if re.match(r"\s*(Safe\w+|NSLock|DispatchQueue|SafeSerialQueue)\b", typ):
+            continue
+        if re.match(r"^\s*_", n):
+            continue  # withFieldLock 저장소
+        # 고객이 직접 넣는 public 설정값은 빼고, SDK가 고치는 필드(internal(set), private(set), internal)만 본다
+        if re.search(r"\b(public|open)\s+var\b", raw) and not re.search(r"\((set)\)", raw):
+            continue
+        # init과 디코딩에서만 넣는 필드는 뺀다. 컬렉션이거나 같은 파일의 다른 함수가 고치는 필드만 본다.
+        coll = re.match(r"\s*(\[|Set<|Dictionary<|Array<)", typ)
+        wrx = re.compile(r"(?<![\w.])(?:self\.)?" + n + r"\s*(=(?!=)|\+=|\.(append|insert|remove\w*)\s*\()")
+        later = [k + 1 for k, l2 in enumerate(code) if k != i and wrx.search(l2) and not b.in_init(k)
+                 and not any(re.search(r"\b" + n + r"\s*!=", code[j]) for j in range(max(0, k - 2), k))]
+        if not coll and not later:
+            continue
+        where = f" (줄 {', '.join(map(str, later[:4]))})" if later else ""
+        yield i + 1, f"잠금으로 지키는 필드와 같은 모델에 잠금 없는 참조형 필드 {n}이 있습니다{where}"
+
+
+# FIELD-08: 오래 사는 매니저가 참조형 저장 필드에 새 객체를 잠금 없이 바꿔 끼움 (읽던 쪽이 해제된 옛 객체를 쥠)
+SWAP_FILES = r"(Manager|Main|Collector|Client|Configuration|Router|Dispatcher|Repository|Service|Context)[^/]*\.swift$"
+
+
+def _check_swap_new_object(path, text, lines, code):
+    b = Blocks(code)
+    sv = stored_vars(lines, code, b)
+    for i, l in enumerate(code):
+        m = re.match(r"^\s*(?:self\.)?(\w+)\s*=\s*(?:self\.)?([A-Z]\w*(?:\.\w+)*\s*\(|create\w*\(|make\w*\()", l)
+        if not m or m.group(1) not in sv:
+            continue
+        _, typ, prot, raw = sv[m.group(1)]
+        if prot or is_value_type(typ) or re.search(r"\b(weak|unowned|lazy)\b", raw):
+            continue
+        if re.match(r"\s*(Int|Bool|Double|String|Date|UUID|Set|Array|Dictionary|\[)", typ):
+            continue
+        if b.in_init(i, m.start(1)) or b.protected(i, m.start(1)):
+            continue
+        yield i + 1, f"참조형 필드 {m.group(1)}에 새 객체를 잠금 없이 바꿔 끼웁니다"
+
+
+# ---------------------------------------------------------------------------
+# SHARED: 공유 컬렉션과 전역 상태 동시 접근
+# ---------------------------------------------------------------------------
+
+# SHARED-01: 잠금 없는 static var (컬렉션이나 참조형)
+def _check_static_var(path, text, lines, code):
+    b = Blocks(code)
+    for i, l in enumerate(code):
+        m = re.search(r"\bstatic\s+(?:(?:private|fileprivate|internal|public)(?:\(set\))?\s+)*var\s+(\w+)\s*(:\s*([^={]+))?(=\s*(.*))?$", l)
+        if not m:
+            continue
+        rest = l[m.end(1):]
+        if re.search(r"\{\s*$", l) and not re.search(r"=", rest):
+            continue  # 계산 프로퍼티
+        if re.search(r"\{\s*(get|set|return|$)", rest) and "=" not in rest:
+            continue
+        typ = (m.group(3) or m.group(5) or "").strip()
+        if is_value_type(typ):
+            continue
+        coll = re.match(r"(\[|Set<|Dictionary<|Array<|NSMapTable|NSHashTable|NSMutable)", typ)
+        inst = re.search(r"(?i)(instance|shared|cache|registry|observers|delegates|handlers|listeners)$", m.group(1)) \
+            and not re.match(r"[\w.]+\.Type\b", typ)
+        if not (coll or inst):
+            continue
+        attr = _prev_attr(lines, i)
+        if re.search(WRAP, attr):
+            continue
+        if b.protected(i):
+            continue
+        name = m.group(1)
+        # 같은 파일에서 실제로 고치는 static var만 본다 (선언만 var인 설정값은 뺌)
+        wrx = re.compile(r"(?<![\w.])(?:Self\.|\w+\.)?" + name + r"\s*\??\s*(\[[^\]]*\]\s*(=|\+=|-=)(?!=)|\.(append|insert|remove\w*|updateValue|formUnion)\s*\(|(=|\+=|-=)(?!=))")
+        writes = [k for k, l2 in enumerate(code) if k != i and wrx.search(l2) and not b.protected(k)]
+        if not writes:
+            continue
+        yield i + 1, f"잠금 없는 static var {name}을 {len(writes)}곳에서 고칩니다"
+
+
+# SHARED-02: NSMapTable, NSHashTable, NSMutable* 컨테이너를 잠금 밖에서 고치거나 순회함
+NS_TYPES = r"NSMapTable|NSHashTable|NSMutableDictionary|NSMutableArray|NSMutableSet|NSMutableOrderedSet|NSPointerArray|NSCountedSet"
+NS_MUT = r"\.(setObject|removeObject|removeAllObjects|addObject|addObjects|removeObjects|insert|add|remove|addPointer|removePointer|compact|objectEnumerator|keyEnumerator|allObjects)\b"
+
+
+def _check_ns_container(path, text, lines, code):
+    names = set()
+    for l in code:
+        for m in re.finditer(r"\b(?:var|let)\s+(\w+)\s*(?::\s*(?:" + NS_TYPES + r")\b|=\s*(?:" + NS_TYPES + r")\b)", l):
+            names.add(m.group(1))
+        m = re.search(r"\b(?:var|let)\s+(\w+)\s*:\s*Safe\w+<[^>]*(" + NS_TYPES + r")", l)
+        if m:
+            src = m.group(1)
+            for l2 in code:
+                m2 = re.search(r"\b(?:let|var)\s+(\w+)\s*=\s*(?:self\.)?" + src + r"\[", l2)
+                if m2:
+                    names.add(m2.group(1))
+    if not names:
+        return
+    b = Blocks(code)
+    rx = re.compile(r"(?<![\w.])(?:self\.)?(" + "|".join(map(re.escape, names)) + r")\s*\??" + NS_MUT)
+    for i, l in enumerate(code):
+        for m in rx.finditer(l):
+            if b.in_init(i, m.start()):
+                continue
+            if b.protected(i, m.start()):
+                continue
+            yield i + 1, f"스레드 안전하지 않은 {m.group(1)}을 잠금 밖에서 고치거나 순회합니다"
+            break
+
+
+# SHARED-03: 오래 사는 공유 객체(매니저, 캐시, 저장소)의 컬렉션 var를 잠금 밖에서 고침
+SHARED_FILES = r"(Manager|Cache|Storage|Store|Collector|Broadcaster|Dispatcher|Registry|Repository|Synchronizer|Tracker|Deduplicator|Pool|Main)[^/]*\.swift$"
+COLL_TYPE = re.compile(r"^\s*(\[.*\]|Set<.*>|Dictionary<.*>|Array<.*>)\s*[?!]?\s*$")
+COLL_INIT = re.compile(r"^\s*(\[\s*:?\s*\]|Set<.*>\(\)|\[.*\]\(\)|Dictionary<.*>\(\)|Array<.*>\(\))")
+
+
+def _check_shared_collection(path, text, lines, code):
+    b = Blocks(code)
+    sv = stored_vars(lines, code, b)
+    names = {}
+    for n, (i, typ, prot, raw) in sv.items():
+        if prot:
+            continue
+        if COLL_TYPE.match(typ) or COLL_INIT.match(typ):
+            names[n] = i
+    if not names:
+        return
+    rx = re.compile(r"(?<![\w.$])(?:self\.)?(" + "|".join(map(re.escape, names)) + r")\s*\??\s*"
+                    r"(\[[^\]]*\]\s*(=|\+=|-=)(?!=)|\.(append|insert|remove\w*|update\w*|formUnion|subtract|merge|sort|reverse|popLast|popFirst|swapAt)\s*\(|(\+=|-=)|=(?!=)\s*\S)")
+    writes = {}
+    for i, l in enumerate(code):
+        for m in rx.finditer(l):
+            n = m.group(1)
+            if b.in_init(i, m.start()) or b.protected(i, m.start()):
+                continue
+            if re.search(r"\b(let|var)\s+" + n + r"\b", l):
+                continue
+            writes.setdefault(n, []).append(i + 1)
+    # 변수마다 선언 줄에 한 번만 알린다. 메시지에 잠금 밖 쓰기 줄을 적는다.
+    for n, ws in sorted(writes.items(), key=lambda kv: names[kv[0]]):
+        yield names[n] + 1, f"공유 객체의 컬렉션 {n}을 잠금 없이 고칩니다 (줄 {', '.join(map(str, ws[:6]))})"
+
+
+# SHARED-04: 여러 스레드가 쓰는 큐, 세션, 잠금, 중복 제거기를 lazy var로 만듦 (처음 접근이 겹치면 둘이 생김)
+def _check_lazy_sync(path, text, lines, code):
+    for i, l in enumerate(code):
+        m = re.search(r"\blazy\s+var\s+(\w+)\s*(?::\s*([\w.<>?!\[\]: ]+?))?\s*=\s*(.*)$", l)
+        if not m:
+            continue
+        typ, init = (m.group(2) or ""), m.group(3)
+        hit = re.search(r"(Queue|URLSession|Lock|Deduplicator|Semaphore|DispatchGroup)\b", typ) or \
+            re.match(r"(DispatchQueue|OperationQueue|SafeSerialQueue|URLSession|NSLock|NSRecursiveLock|DispatchSemaphore|DispatchGroup|\w*Deduplicator)\s*[(.]", init)
+        if not hit and init.strip().startswith("{"):
+            body = "\n".join(code[i:i + 8])
+            hit = re.search(r"\b(DispatchQueue|OperationQueue|SafeSerialQueue|URLSession)\s*\(|create\w*URLSession\(", body)
+        if hit:
+            yield i + 1, f"lazy var {m.group(1)}는 스레드 안전하지 않게 초기화됩니다"
+
+
+# SHARED-05: 함수 안 지역 var 컬렉션이나 카운터를 비동기 콜백(DispatchGroup, 반복 로드)에서 잠금 없이 고침
+def _check_captured_local(path, text, lines, code):
+    b = Blocks(code)
+    seen = set()
+    for i, l in enumerate(code):
+        if not re.search(r"\.enter\(\)|\bDispatchGroup\(\)", l):
+            continue
+        # enter() 앞쪽 20줄에서 지역 var를 찾는다
+        names = set()
+        for k in range(max(0, i - 20), i + 1):
+            for m in re.finditer(r"^\s*var\s+(\w+)\s*(?::\s*[^=]+)?=\s*(.*)$", code[k]):
+                if not b.member_level(k):
+                    names.add(m.group(1))
+        if not names:
+            continue
+        rx = re.compile(r"(?<![\w.])(" + "|".join(map(re.escape, names)) + r")\s*(\[[^\]]*\]\s*=(?!=)|\.(append|insert|remove\w*)\s*\(|\+=|-=)")
+        for j in range(i + 1, min(len(code), i + 40)):
+            if j in seen:
+                continue
+            for m in rx.finditer(code[j]):
+                if b.in_closure(j, m.start()) and not b.protected(j, m.start()):
+                    seen.add(j)
+                    yield j + 1, f"비동기 콜백이 지역 변수 {m.group(1)}를 잠금 없이 고칩니다"
+                    break
+
+
+# SHARED-07: Dictionary(uniqueKeysWithValues:)는 키가 겹치면 종료함 (여러 줄에 나눠 쓴 호출도 봄)
+def _check_unique_keys(path, text, lines, code):
+    for i, l in enumerate(code):
+        if re.search(r"Dictionary\s*\(\s*uniqueKeysWithValues\s*:", l):
+            yield i + 1, "키가 겹치면 종료합니다"
+        elif re.search(r"Dictionary\s*\(\s*$", l) and i + 1 < len(code) and re.match(r"\s*uniqueKeysWithValues\s*:", code[i + 1]):
+            yield i + 1, "키가 겹치면 종료합니다"
+
+
+# ---------------------------------------------------------------------------
+# SAFE: Safe 컬렉션과 스레드 안전 래퍼 안의 잠금 누락
+# ---------------------------------------------------------------------------
+
+SAFE_FILES = r"(^|/)(Safe\w*|\w*Atomic\w*|\w*ThreadSafe\w*|SBUPropertyWrapper)\.swift$"
+
+
+# SAFE-01: 스레드 안전 래퍼 안에서 내부 저장소를 큐나 잠금 밖에서 읽거나 씀
+def _check_safe_storage(path, text, lines, code):
+    b = Blocks(code)
+    # 큐나 잠금을 가진 타입과 그 저장 var를 모은다
+    guarded = {}
+    for i, l in enumerate(code):
+        m = re.search(r"\b(class|struct|actor)\s+(\w+)", l)
+        if not m or "{" not in l and (i + 1 >= len(code) or "{" not in code[i + 1]):
+            continue
+        end = body_end(code, b, i)
+        body = range(i + 1, end)
+        d = b.depth(i) + 1
+        has_guard = any(re.search(r"\b(let|var)\s+(queue|lock|atomicQueue|\w*Lock)\b", code[k]) and b.depth(k) == d for k in body)
+        if not has_guard:
+            continue
+        store = set()
+        for k in body:
+            if b.depth(k) != d:
+                continue
+            mm = re.match(r"^\s*(?:(?:private|fileprivate|internal|public|@_spi\(\w+\))\s+)*var\s+(\w+)\s*[:=]([^{]*)$", code[k])
+            if mm and not re.search(r"(?i)(queue|lock)", mm.group(1)):
+                store.add(mm.group(1))
+        if store:
+            guarded[m.group(2)] = (store, i, end)
+    if not guarded:
+        return
+    for tname, (store, start, end) in guarded.items():
+        spans = [(start, end)]
+        for i, l in enumerate(code):
+            if re.search(r"\bextension\s+" + tname + r"\b", l):
+                spans.append((i, body_end(code, b, i)))
+        rx = re.compile(r"(?<![\w$.])(?:self\.|lhs\.|rhs\.)?(" + "|".join(map(re.escape, store)) + r")\b(?!\s*:)")
+        for s0, e0 in spans:
+            for i in range(s0 + 1, min(e0, len(code))):
+                for m in rx.finditer(code[i]):
+                    st = b.stack_at(i, m.start())
+                    if not st or st[-1] in ("type", "type_main", "type_actor"):
+                        continue  # 선언 줄
+                    if b.in_init(i, m.start()) or b.protected(i, m.start()):
+                        continue
+                    yield i + 1, f"{tname}의 내부 저장소 {m.group(1)}를 큐나 잠금 밖에서 씁니다"
+                    break
+
+
+# SAFE-02: 안에 큐가 있는 struct(SortedArray)를 보호 없는 저장 var로 들고 있음
+def _check_inner_queue_struct(path, text, lines, code):
+    b = Blocks(code)
+    for n, (i, typ, prot, raw) in stored_vars(lines, code, b).items():
+        if prot or not re.match(r"\s*SortedArray<", typ):
+            continue
+        if re.search(r"\{\s*$", code[i]):
+            continue  # 계산 프로퍼티
+        yield i + 1, f"SortedArray 저장 프로퍼티 {n}에 @Atomic이 없습니다"
+
+
+# 메인 스레드에서만 도는 화면, 테마, 리소스 코드 (SHARED-01은 여기를 보지 않음)
+SKIP_A_UI = r"(^|/)(Tests?|.*Tests|\w*Test[\w-]*|QuickStart|Demos?|Utils/AppInfoSetting|\w*TestHelper|Sample[^/]*|Example[^/]*|Views?|Theme|Resources|Enums|SendbirdSwiftUI)/|Window\.swift$"
+
+SKIP_A_UI_MODULE = SKIP_A_UI.replace("|Views?|", "|Views?|ViewData|Module|")
+
+
+RULES = [
+    {"id": "FIELD-01", "type": "field", "level": "warning",
+     "title": "로그 보간에 chat 채널 객체를 통째로 넣음 (description이 채널 전체를 인코딩)",
+     "check": _check_log_model, "unless": r"safeDescription|crash-rule-ok"},
+    {"id": "FIELD-02", "type": "field", "level": "warning",
+     "title": "update(with:) 계열 함수가 잠금 없는 참조형 저장 필드를 바꿔 끼움",
+     "skip_files": SKIP_A_UI_MODULE.replace("|ViewData|", "|ViewData|ViewModel|PropertyWrapper|Localization|Cells|Components|Util|")[:-len("|Window\\.swift$")] + r"|Window\.swift$|Params\.swift$|MarkdownUI/|Deprecated/|PropertyWrappers/",
+     "check": _check_update_unprotected},
+    {"id": "FIELD-03", "type": "field", "level": "warning",
+     "title": "컬렉션에서 꺼낸 캐시 객체의 참조형 필드를 그 자리에서 바꿈",
+     "check": _check_field_through_subscript},
+    {"id": "FIELD-04", "type": "field", "level": "warning",
+     "title": "직렬 큐 블록 안에서 Task를 만들어 이벤트 처리 순서와 배타성이 깨짐",
+     "check": _check_queue_task},
+    {"id": "FIELD-05", "type": "field", "level": "warning",
+     "title": "chat 캐시 채널의 channelURL을 다시 읽어 자기 값이나 키로 씀",
+     "files": r"^AIAgent/", "regex": FOREIGN_FIELD},
+    {"id": "FIELD-06", "type": "field", "level": "warning",
+     "title": "캐시 인스턴스를 같은 인스턴스 검사 없이 update(with:)로 갱신함",
+     "check": _check_self_update},
+    {"id": "FIELD-07", "type": "field", "level": "warning",
+     "title": "잠금으로 지키는 필드와 같은 모델에 잠금 없는 참조형 필드가 남음",
+     "files": MODEL_FILES, "check": _check_mixed_model},
+    {"id": "FIELD-08", "type": "field", "level": "warning",
+     "title": "오래 사는 매니저가 참조형 필드에 새 객체를 잠금 없이 바꿔 끼움",
+     "files": SWAP_FILES, "skip_files": SKIP_A_UI_MODULE, "check": _check_swap_new_object},
+    {"id": "SHARED-01", "type": "shared", "level": "warning",
+     "title": "잠금 없는 static var",
+     "skip_files": SKIP_A_UI, "check": _check_static_var, "unless": r"NSLock|\.sync\s*\{|withLock|nonisolated\(unsafe\)", "context": 0},
+    {"id": "SHARED-02", "type": "shared", "level": "warning",
+     "title": "NSMapTable이나 NSMutable 컨테이너를 잠금 밖에서 고치거나 순회함",
+     "check": _check_ns_container},
+    {"id": "SHARED-03", "type": "shared", "level": "warning",
+     "title": "공유 매니저나 캐시의 컬렉션 var를 잠금 없이 고침",
+     "files": SHARED_FILES, "skip_files": SKIP_A_UI_MODULE, "check": _check_shared_collection},
+    {"id": "SHARED-04", "type": "shared", "level": "warning",
+     "title": "큐, 세션, 잠금을 lazy var로 만들어 처음 접근이 겹치면 둘이 생김",
+     "skip_files": SKIP_A_UI_MODULE, "check": _check_lazy_sync},
+    {"id": "SHARED-05", "type": "shared", "level": "warning",
+     "title": "비동기 콜백이 지역 var 컬렉션이나 카운터를 잠금 없이 고침",
+     "check": _check_captured_local},
+    {"id": "SHARED-07", "type": "shared", "level": "warning",
+     "title": "Dictionary(uniqueKeysWithValues:)는 키가 겹치면 종료함",
+     "check": _check_unique_keys},
+    {"id": "SAFE-01", "type": "new:unsafe-collection", "level": "warning",
+     "title": "스레드 안전 래퍼가 내부 저장소를 큐나 잠금 밖에서 씀",
+     "files": SAFE_FILES, "check": _check_safe_storage},
+    {"id": "SAFE-02", "type": "new:unsafe-collection", "level": "error",
+     "title": "안에 큐가 있는 SortedArray를 보호 없는 저장 var로 들고 있음",
+     "check": _check_inner_queue_struct},
+]
+
+# 테스트, 샘플, 데모 앱은 보지 않는다 (스캐너 기본값에 QuickStart, Demos, 테스트 도우미, 앱 설정 화면을 더함)
+SKIP_A = (r"(^|/)(Tests?|UnitTests|IntegrationTests|.*Tests|Pods|Carthage|\.build|DerivedData|Sample[^/]*|Example[^/]*"
+          r"|fastlane|vendor|ThirdParty|QuickStart|Demos?|Utils/AppInfoSetting|\w*TestHelper|\w*Test[\w-]*)/")
+for _r in RULES:
+    _r.setdefault("skip_files", SKIP_A)
