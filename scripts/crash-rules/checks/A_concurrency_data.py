@@ -386,6 +386,22 @@ def _check_swap_new_object(path, text, lines, code):
 # SHARED: 공유 컬렉션과 전역 상태 동시 접근
 # ---------------------------------------------------------------------------
 
+def _owner_spans(code, b, i):
+    """i번째 줄 선언을 품은 타입의 이름과, 같은 파일에서 그 타입의 본문(타입 선언과 extension)이 차지하는 줄 범위들.
+    타입 안이 아니면 None."""
+    d = b.depth(i)
+    for j in range(i - 1, -1, -1):
+        m = re.search(r"\b(class|struct|enum|extension|actor)\s+([\w.]+)", code[j])
+        if m and b.depth(j) == d - 1 and body_end(code, b, j) > i:
+            name = m.group(2).split(".")[-1]
+            spans = [(k, body_end(code, b, k)) for k, l in enumerate(code)
+                     if re.search(r"\b(class|struct|enum|extension|actor)\s+(?:[\w.]+\.)?" + re.escape(name) + r"\b", l)]
+            return name, spans
+        if b.depth(j) < d - 1:
+            return None
+    return None
+
+
 # SHARED-01: 잠금 없는 static var (컬렉션이나 참조형)
 def _check_static_var(path, text, lines, code):
     b = Blocks(code)
@@ -421,8 +437,20 @@ def _check_static_var(path, text, lines, code):
         # 쓰는 위치(열)의 보호 구간을 본다. 한 줄에 쓴 `lock.withLock { x = 1 }`은 보호로 치고,
         # `cache[key] = NSLock()`처럼 우변에 잠금 이름만 있는 쓰기는 보호로 치지 않는다.
         # 한 줄에 쓰기가 여럿이면 모두 본다. `lock.withLock { cache[a] = 1 }; cache[b] = 2`의 두 번째 쓰기는 보호 밖이다.
+        # 쓰기는 선언한 타입 안(이름만, self., Self., 타입 이름.)과 밖의 `타입 이름.변수`만 센다. 같은 파일의 다른 타입에
+        # 같은 이름의 static var가 있으면 그 타입의 쓰기는 이 선언의 것이 아니다 (chat-ios #1891, uikit-ios #1535 Kai 리뷰).
+        owner = _owner_spans(code, b, i)
+        in_rx = out_rx = wrx
+        if owner:
+            tail = wrx.pattern.split(r"(?:Self\.|\w+\.)?", 1)[1]
+            # 타입 안의 `self.`도 센다. static 메서드에서 `self`는 타입 자신이다.
+            in_rx = re.compile(r"(?<![\w.])(?:[Ss]elf\.|" + re.escape(owner[0]) + r"\.)?" + tail)
+            out_rx = re.compile(r"(?<![\w.])" + re.escape(owner[0]) + r"\." + tail)
+
+        def rx_at(k):
+            return in_rx if not owner or any(s0 <= k < e0 for s0, e0 in owner[1]) else out_rx
         writes = [k for k, l2 in enumerate(code)
-                  if k != i and any(not b.protected(k, mw.start()) for mw in wrx.finditer(l2))]
+                  if k != i and any(not b.protected(k, mw.start()) for mw in rx_at(k).finditer(l2))]
         # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
         # 선언 줄(과 attribute가 있는 윗줄)도 함께 넘긴다. PR이 선언의 보호(@Atomic, nonisolated(unsafe))만 지워도
         # diff 범위가 쓰는 줄의 경고를 버리지 않는다.

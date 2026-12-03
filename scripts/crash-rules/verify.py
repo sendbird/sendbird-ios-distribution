@@ -50,6 +50,7 @@ CONFIG_ARG = re.compile(r"--config[ =]+(['\"]?)" + re.escape(LINT_FILE) + r"\1(\
 #   `printf '# child_config: …'`, `printf '  child_config: …'`(주석이나 들여쓴 줄)
 # printf는 형식의 %s, %b, %c, 숫자 변환과 폭, 정밀도, `--`를 셸처럼 적용한다. `%.0s`(빈 글자)나 `%60s`(들여쓰기)는 연결이 아니고,
 # `printf '%b' '\nchild_config: …\n'`은 연결이다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1077과 #1078 리뷰).
+# echo의 `-e`, `-E`, `-n`은 셸마다 옵션이거나 글자라서, 이런 echo는 연결로 보지 않는다 (ai-agent-ios #1077 Kai 리뷰).
 SH_OPS = ("&>>", "&&", "||", ";;", ">>", "&>", ">|", ">&", "<&", "<<", ";", "&", "|", "(", ")", "<", ">")
 SH_SPLIT = {"&&", "||", ";;", ";", "&", "|", "(", ")"}
 SH_STDOUT = {">", ">>", ">|", "&>", "&>>", ">&"}
@@ -225,13 +226,18 @@ def _appended_outputs(cmd):
         return [text] if text is not None else []
     if prog != "echo":
         return []
+    # 옵션을 받는 셸과 macOS /bin/sh처럼 `-e`를 글자로 출력하는 셸이 있다. 옵션이 있으면 두 출력을 모두 만들고
+    # 둘 다 연결일 때만 인정한다. 글자로 출력하면 줄이 `-e child_config:`로 시작하므로 사실상 거부된다 (ai-agent-ios #1077 Kai 리뷰).
+    literal = " ".join(rest)
     flags = ""
     while rest and re.fullmatch(r"-[neE]+", rest[0]):
         flags += rest.pop(0)[1:]
     text = " ".join(rest)
     last = max(flags.rfind("e"), flags.rfind("E"))
     if last >= 0:
-        return [_unescape(text) if flags[last] == "e" else text]
+        return [_unescape(text) if flags[last] == "e" else text, literal, _unescape(literal)]
+    if flags:
+        return [text, literal]
     # -e 없이 쓴 \n을 풀지는 셸마다 다르다. 두 경우 모두 연결일 때만 인정한다.
     return [text, _unescape(text)] if "\\" in text else [text]
 

@@ -430,8 +430,9 @@ def _workflow_triggers(lines):
 
 
 def _abi_runs_on_pr(lines):
-    t = _workflow_triggers(lines)
-    return t is not None and bool(t[1] & {"pull_request", "pull_request_target"})
+    """develop 대상 PR에서도 도는 ABI workflow인지. 이벤트 이름뿐 아니라 release/ 브랜치에만 도는 조건까지
+    _check_abi_workflow와 같은 기준으로 본다 (ai-agent-ios #1078 Damon 리뷰)."""
+    return _workflow_triggers(lines) is not None and not any(True for _ in _check_abi_workflow("", "", lines, lines))
 
 
 def _abi_workflow_gone(root, path, remaining):

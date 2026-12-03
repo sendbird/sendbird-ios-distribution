@@ -85,6 +85,35 @@ def _qname(expr):
 
 # ---------------------------------------------------------------- TWICE
 
+def _stored_closures(code, b, e):
+    """b~e 줄에서 만들어 두고 나중에 실행하는 클로저 본문의 ('{' 줄, 열, '}' 줄, 열) 목록.
+    `DispatchWorkItem { }`과 `let x = { }`처럼 대입한 클로저다. 바로 부르는 `{ }()`는 지금 실행되므로 뺀다."""
+    out = []
+    rx = re.compile(r"\bDispatchWorkItem\b[^{\n]*\{|=\s*\{")
+    for j in range(b, e + 1):
+        for m in rx.finditer(code[j]):
+            ci = m.end() - 1
+            ej = _match_brace(code, j, ci)
+            depth, ec = 0, None
+            for k in range(ci if ej == j else 0, len(code[ej])):
+                if ej == j and k < ci:
+                    continue
+                c = code[ej][k]
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if (ej != j and depth < 0) or (ej == j and depth == 0):
+                        ec = k
+                        break
+            if ec is None:
+                continue
+            if code[ej][ec + 1:].lstrip().startswith("("):
+                continue
+            out.append((j, ci, ej, ec))
+    return out
+
+
 # DispatchGroup 에서 enter 보다 먼저 나오는 leave (조기 종료 분기에서 enter 없이 leave)
 def _check_leave_before_enter(path, text, lines, code):
     for name, s, b, e in _functions(code):
@@ -93,8 +122,12 @@ def _check_leave_before_enter(path, text, lines, code):
         for j in body:
             for m in re.finditer(r"([\w.]*\w)\.enter\(\)", code[j]):
                 first_enter.setdefault(_qname(m.group(1)), j)
+        stored = _stored_closures(code, b, e)
         for j in body:
             for m in re.finditer(r"([\w.]*\w)\.leave\(\)", code[j]):
+                if any((sj < j or (sj == j and sc < m.start())) and (j < ej or (j == ej and m.start() < ec))
+                       for sj, sc, ej, ec in stored):
+                    continue  # 만들어 두고 나중에 실행하는 클로저 안: 선언 위치가 실행 순서가 아니다
                 g = _qname(m.group(1))
                 if g in first_enter and j < first_enter[g]:
                     yield j + 1, f"{g}.leave()가 {g}.enter()보다 먼저 나옴. enter 없이 leave하면 dispatch_group_leave 불균형으로 종료"

@@ -365,6 +365,7 @@ def script_comment_lines(path, lines):
         kind = "sh"
     ruby = path.endswith((".podspec", ".rb"))
     local_vars = set()  # Ruby: 지금까지 대입한 지역 변수와 블록, 메서드 인자 이름
+    scopes = []         # Ruby: def, class, module에 들어가기 전의 (들여쓰기, 지역 변수). 같은 들여쓰기의 end에서 돌아간다
     pct = None  # Ruby 퍼센트 문자열 `%q(…)`, `%w[…]`: (여는 글자, 닫는 글자, 깊이). 여러 줄로 이어진다
     out = []
     block_of = [None] * len(lines)  # YAML 블록 문자열 안의 줄이면 그 블록을 연 줄 번호
@@ -385,6 +386,20 @@ def script_comment_lines(path, lines):
             else:
                 block = None
         in_block = block_of[n] is not None
+        one_line_scope = None
+        if ruby and q is None and pct is None:
+            # def, class, module 본문은 바깥 지역 변수를 보지 못하는 새 범위다. 앞 메서드의 `payload = []`가
+            # 다른 메서드의 `payload <<DOC`를 더하기로 만들지 않는다 (ai-agent-ios #1078 Kai 리뷰).
+            sm = re.match(r"(\s*)(?:(?:private|protected|public)\s+)?(?:def|class|module)\b", l)
+            em = re.match(r"(\s*)end\b", l)
+            if sm:
+                if re.search(r"\bend\s*$", l):
+                    one_line_scope = local_vars
+                else:
+                    scopes.append((len(sm.group(1)), local_vars))
+                local_vars = set()
+            elif em and scopes and scopes[-1][0] == len(em.group(1)):
+                local_vars = scopes.pop()[1]
         i, cut, pending = 0, "", None
         while i < len(l):
             c = l[i]
@@ -474,6 +489,8 @@ def script_comment_lines(path, lines):
         if ruby:
             code_part = l[:len(l) - len(cut)] if cut else l
             local_vars.update(_ruby_assigned(code_part))
+            if one_line_scope is not None:
+                local_vars = one_line_scope
         out.append(cut if re.match(r"(#|//)\s*crash-rule:ignore\b", cut) else "")
         if kind == "yaml" and block is None and not q:
             code = (l[:len(l) - len(cut)] if cut else l).rstrip()
@@ -575,19 +592,22 @@ def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None, gone
 
 
 def _msg_key(msg):
-    """base 비교용 메시지. 줄 번호(`선언 12행`)는 위아래 줄이 바뀌면 달라지므로 뺀다."""
-    return re.sub(r"\d+", "", msg)
+    """base 비교용 메시지. 줄 번호(`선언 12행`, `30줄`)는 위아래 줄이 바뀌면 달라지므로 뺀다.
+    변수 이름의 숫자는 남긴다. cache1과 cache2의 경고를 같은 경고로 보면 안 된다 (ai-agent-ios #1078, uikit-ios #1535 Damon 리뷰)."""
+    return re.sub(r"\d+(?=\s*(?:행|줄))", "", msg)
 
 
-def scope_filter(root, touched, base=None, rules=()):
+def scope_filter(root, touched, base=None, rules=(), hits=None):
     """diff 모드에서 위반을 볼지 정하는 함수. 걸린 줄이 바뀌었거나, 그 줄을 감싼 함수 안이 바뀌거나 지워졌으면 본다.
     .swift가 아닌 파일은 파일이 바뀌었으면 모두 본다(ABI-03처럼 파일 전체의 조건을 보는 규칙).
     위반이 기대는 다른 줄(also, 예: 쓰기 경고의 변수 선언과 윗줄)만 바뀐 경우에는 base에 같은 위반이 없을 때만 본다.
-    선언 윗줄의 `@InternalAtomic`을 주석으로 바꾼 PR은 잡고, 윗줄의 주석만 고친 PR은 기존 경고를 새로 내지 않는다."""
+    선언 윗줄의 `@InternalAtomic`을 주석으로 바꾼 PR은 잡고, 윗줄의 주석만 고친 PR은 기존 경고를 새로 내지 않는다.
+    hits(지금 head의 위반 전체)를 주면 base와 횟수로 비교한다. 같은 글자의 위반이 base보다 많아지면 늘어난 것이 있다는 뜻이다."""
     spans = {}
     by_id = {r["id"]: r for r in rules}
     mb = []
     old = {}
+    cur = {}
 
     def in_base(h):
         if base is None or h["rule"] not in by_id:
@@ -597,20 +617,28 @@ def scope_filter(root, touched, base=None, rules=()):
             mb.append(r.stdout.strip() if r.returncode == 0 else "")
         key = (h["file"], h["rule"])
         if key not in old:
-            texts = set()
+            texts = collections.Counter()
             if mb[0]:
                 r = subprocess.run(["git", "-C", root, "show", f"{mb[0]}:{h['file']}"], capture_output=True, text=True,
                                    encoding="utf-8", errors="ignore")
                 if r.returncode == 0:
                     lines = r.stdout.split("\n")
                     code = _cached_strip(os.path.join(root, h["file"]), r.stdout, lines) if h["file"].endswith(".swift") else lines
+                    notes = directive_lines(h["file"], r.stdout, lines)
                     for n, msg, *_ in run_rule(by_id[h["rule"]], h["file"], r.stdout, lines, code):
-                        if 0 < n <= len(lines):
-                            texts.add((lines[n - 1].strip(), _msg_key(msg)))
+                        # base에서 억제 주석으로 꺼 둔 위반은 base에 없던 것으로 본다
+                        if 0 < n <= len(lines) and not suppressed(notes, n, h["rule"]):
+                            texts[(lines[n - 1].strip(), _msg_key(msg))] += 1
             old[key] = texts
+            cur[key] = collections.Counter((x["text"].strip(), _msg_key(x["message"])) for x in hits or ()
+                                           if (x["file"], x["rule"]) == key)
         # 줄 글자와 함께 메시지(변수 이름)도 비교한다. `a.removeAll(); b.removeAll()`에서 base에 a의 경고만 있었으면
         # b의 보호를 지워 생긴 b의 경고는 base에 없던 경고다 (auth-ios #234, uikit-ios #1535, chat-ios #1891 리뷰).
-        return (h["text"].strip(), _msg_key(h["message"])) in old[key]
+        # 두 타입에 같은 이름과 같은 쓰기 줄이 있으면 글자가 같아서, 횟수가 base보다 늘었는지로 본다 (chat-ios #1891, uikit-ios #1535 Kai 리뷰).
+        k = (h["text"].strip(), _msg_key(h["message"]))
+        if hits is None:
+            return old[key][k] > 0
+        return cur[key][k] <= old[key][k]
 
     def funcs(f):
         if f not in spans:
@@ -631,8 +659,10 @@ def scope_filter(root, touched, base=None, rules=()):
         fn = enclosing_function(None, h["line"], funcs(h["file"]))
         if fn and any(fn[1] <= x <= fn[2] for x in t):
             return True
-        # 위반이 기대는 다른 줄(예: 쓰기 경고의 변수 선언)이 바뀌었으면, base에 없던 위반일 때 본다
-        return any(x in t for x in h.get("also", ())) and not in_base(h)
+        # 위반이 기대는 다른 줄(예: 쓰기 경고의 변수 선언)이나, 억제 주석이 놓이는 바로 윗줄이 바뀌었으면
+        # base에 없던 위반일 때 본다. 윗줄의 억제 주석을 일반 주석으로 바꾸면 base에서 꺼 두었던 위반이 다시 켜진다
+        # (ai-agent-ios #1077 Codex 리뷰).
+        return any(x in t for x in (*h.get("also", ()), h["line"] - 1)) and not in_base(h)
     return keep
 
 
@@ -807,7 +837,7 @@ def main():
         open(a.write_baseline, "w").write(baseline_text(hits))
         print(f"기준 목록에 {len(hits)}건을 적었습니다: {a.write_baseline}")
         return
-    keep = scope_filter(a.root, touched, a.diff, rules) if touched is not None else None
+    keep = scope_filter(a.root, touched, a.diff, rules, hits) if touched is not None else None
     if a.baseline:
         hits = subtract_baseline(hits, load_baseline(a.baseline), keep or (lambda h: True))
     if keep:

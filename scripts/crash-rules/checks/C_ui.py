@@ -214,18 +214,65 @@ def _check_range_two_reads(path, text, lines, code):
 
 # COUNT-08: cellForItemAt, supplementary view 콜백, diffable data source provider에서 dequeue하지 않은
 # UICollectionViewCell()이나 빈 supplementary view를 돌려줌
+def _open_braces(code, i, col):
+    """i번째 줄 col열 앞에서 아직 닫히지 않은 '{'의 (줄, 열) 목록. 바깥부터 안쪽 순서."""
+    stack = []
+    for j in range(i + 1):
+        end = col if j == i else len(code[j])
+        for k in range(end):
+            c = code[j][k]
+            if c == "{":
+                stack.append((j, k))
+            elif c == "}" and stack:
+                stack.pop()
+    return stack
+
+
+def _brace_head(code, j, k):
+    """(j, k)의 '{' 앞에 있는 문장. Swift 문장은 줄바꿈으로 끝나므로, 윗줄이 쉼표나 여는 괄호, 연산자로 끝나거나
+    이 줄이 닫는 괄호나 `->`, `else`, `where`로 시작해 이어질 때만 윗줄을 붙인다."""
+    parts = [code[j][:k]]
+    for n in range(j - 1, max(-1, j - 12), -1):
+        if re.search(r"[{};]", parts[0]):
+            break
+        prev = code[n].rstrip()
+        if not (re.search(r"([,(\[:=]|&&|\|\||->|\bin)$", prev)
+                or re.match(r"\s*([)\].]|->|&&|\|\||else\b|where\b|throws\b|async\b|rethrows\b)", parts[0])):
+            break
+        parts.insert(0, code[n])
+    head = "\n".join(parts)
+    return re.split(r"[{};]", head)[-1]
+
+
+CELL_CALLBACK = re.compile(r"\bcellForItemAt\b|\bviewForSupplementaryElementOfKind\b")
+CELL_PROVIDER = re.compile(r"\bUICollectionViewDiffableDataSource\b[^{]*$|\b(cellProvider|supplementaryViewProvider)\s*[:=]\s*$")
+CONTROL = re.compile(r"\s*(if|guard|else|for|while|switch|do|repeat|catch|defer)\b")
+
+
+def _returns_to_cell_callback(code, i, col):
+    """i번째 줄 col열의 return이 collectionView가 셀을 받는 자리(셀과 supplementary view 콜백, diffable provider)로
+    돌아가는지. 반환을 감싼 중괄호를 안쪽부터 바깥으로 따라가며, if나 guard 같은 제어문은 건너뛰고 처음 만나는
+    함수나 클로저로 판단한다. 줄 수로 함수 시작을 어림하지 않아 긴 본문과 앞에 닫힌 지역 함수에도 맞는다
+    (ai-agent-ios #1078, uikit-ios #1535 Damon 리뷰)."""
+    for j, k in reversed(_open_braces(code, i, col)):
+        head = _brace_head(code, j, k)
+        if re.search(r"\b(func|subscript)\b|(?<![.\w])init\s*[?!]?\s*[(<]", head):
+            return bool(CELL_CALLBACK.search(head))
+        if CONTROL.match(head):
+            continue
+        # 다른 클로저, 계산 프로퍼티, 타입 본문 안의 return은 셀을 받는 자리로 돌아가지 않는다
+        return bool(CELL_PROVIDER.search(head))
+    return False
+
+
 def _check_undequeued_cell(path, text, lines, code):
     for i, l in enumerate(code):
-        if not re.search(r"\breturn\s+(UICollectionViewCell|UICollectionReusableView)\s*\(\s*\)", l):
+        m = re.search(r"\breturn\s+(UICollectionViewCell|UICollectionReusableView)\s*\(\s*\)", l)
+        if not m:
             continue
         # collectionView가 셀을 받는 자리에서만 본다. 셀을 만들어 돌려주는 일반 함수는 dequeue할 필요가 없다.
-        start = _func_start(code, i)
-        head = "\n".join(code[start:i + 1]).split("{")[0]
-        if not (re.search(r"\bcellForItemAt\b|\bviewForSupplementaryElementOfKind\b", head)
-                or re.search(r"\bUICollectionViewDiffableDataSource\b|\bsupplementaryViewProvider\b|\bcellProvider\b",
-                             "\n".join(code[start:i + 1]))):
-            continue
-        yield i + 1, "dequeue하지 않은 셀을 돌려줌. UICollectionView는 NSInternalInconsistencyException으로 종료"
+        if _returns_to_cell_callback(code, i, m.start()):
+            yield i + 1, "dequeue하지 않은 셀을 돌려줌. UICollectionView는 NSInternalInconsistencyException으로 종료"
 
 
 # COUNT-09: reloadRows나 reloadItems를 부르기 전에 화면 개수와 데이터 개수를 비교하지 않음

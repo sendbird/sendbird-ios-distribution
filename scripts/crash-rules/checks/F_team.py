@@ -45,9 +45,10 @@ RULES = [
      "files": SDK, "skip_files": SKIP, "check": _uint_raw_hash},
     # NUM-02: Double(UInt64.max)나 Double(Int64.max)를 상한으로 써서 다시 정수로 바꿈. 2^64, 2^63으로 반올림돼 범위를 넘음
     # 64비트 정수(Int, UInt, Int64, UInt64)만 본다. Int32 이하의 최댓값은 Double로 정확히 나타나서 넘지 않는다.
+    # `.nextDown`으로 한 칸 내린 상한은 2^63, 2^64보다 작아 정수 범위 안이므로 뺀다 (ai-agent-ios #1078 Codex 리뷰).
     {"id": "NUM-02", "type": "input", "level": "error", "title": "Double(64비트 정수.max)를 상한으로 써서 다시 정수로 바꿈",
      "files": SDK, "skip_files": SKIP,
-     "regex": r"\bmin\([^;]*Double\(\s*U?Int(64)?\.max\s*\)"},
+     "regex": r"\bmin\([^;]*Double\(\s*U?Int(64)?\.max\s*\)(?!\s*\.nextDown\b)"},
     # NUM-03: 초, 타임아웃, 남은 시간 값을 확인 없이 정수로 바꿈. NaN, 무한대, 범위 밖이면 종료
     {"id": "NUM-03", "type": "input", "level": "warning", "title": "시간 값(초, 타임아웃, 남은 시간)을 확인 없이 정수로 바꿈",
      "files": SDK, "skip_files": SKIP, "context": 3,

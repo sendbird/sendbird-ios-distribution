@@ -41,10 +41,12 @@ def _db_close_keeps_pointer(path, text, lines, code):
             continue
         body = code[f[0]:f[1] + 1]
         prop = None
-        bind = re.search(r"\b(?:guard|if)\s+let\s+" + re.escape(arg) + r"\s*=\s*(?:self\.)?(\w+)\b", "\n".join(body))
+        # 조건의 binding은 첫 조건이 아니어도 된다(`guard isOpen, let db = self.database`, 여러 줄 조건 포함).
+        # `[^{]*?`로 조건의 앞부분을 건너뛴다 (ai-agent-ios #1078 Damon 리뷰).
+        cond = r"\b(?:guard|if|while)\b(?:[^{]*?[\s,])?"
+        bind = re.search(cond + r"(?:let|var)\s+" + re.escape(arg) + r"\s*=\s*(?:self\.)?(\w+)\b", "\n".join(body))
         # 축약 binding(guard let database else, if let database {)은 바깥의 같은 이름을 꺼낸 것이라 지역 선언이 아니다
-        own = re.sub(r"\b(?:guard|if|while)\s+(?:let|var)\s+" + re.escape(arg) + r"\s*(?=else\b|\{|,)", "",
-                     "\n".join(body))
+        own = re.sub("(" + cond + r")(?:let|var)\s+" + re.escape(arg) + r"\s*(?=else\b|\{|,)", r"\1", "\n".join(body))
         if bind:
             prop = bind.group(1)
         elif re.search(r"\b(?:let|var)\s+" + re.escape(arg) + r"\b", own):

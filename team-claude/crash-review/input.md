@@ -970,7 +970,7 @@ Double은 가수부가 53비트라 Double(UInt64.max)는 정확히 2^64, Double(
 
 확인 절차:
 
-1. diff에서 `Double(UInt64.max)`, `Double(Int64.max)`, `Double(UInt.max)`, `Double(Int.max)`를 찾습니다. `Int32` 이하의 최댓값은 Double로 정확히 나타나서 지적하지 않습니다.
+1. diff에서 `Double(UInt64.max)`, `Double(Int64.max)`, `Double(UInt.max)`, `Double(Int.max)`를 찾습니다. `Int32` 이하의 최댓값은 Double로 정확히 나타나서 지적하지 않습니다. `Double(Int.max).nextDown`처럼 한 칸 내린 상한은 2^63, 2^64보다 작아 정수 범위 안이므로 지적하지 않습니다.
 2. 그 값과 비교하거나 min으로 자른 뒤 정수로 바꾸면, 엄격한 미만 비교와 정수 상한 반환으로 바꾸라고 적습니다.
 
 나쁜 예:
