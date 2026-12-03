@@ -4,6 +4,7 @@
 unknown(원인을 못 찾고 닫은 크래시)은 코드 규칙이 아니라 운영 규칙(OPS)이라 catalog에만 있다.
 abi 중 구성 파일(Package.swift, podspec, xcconfig, workflow) 검사는 scan.py가 Swift만 읽으므로 catalog의 ci_config에 적었다.
 """
+import os
 import re
 
 # 데모, 샘플, 테스트 도우미는 배포 코드가 아니다.
@@ -315,7 +316,9 @@ def _check_unbounded(path, text, lines, code):
             continue
         n = re.escape(m.group(1))
         grows = re.search(r"\b" + n + r"\s*(\.(insert|append|formUnion)\(|\[[^\]]+\]\s*=(?!=))", text)
-        shrinks = re.search(r"\b" + n + r"\s*(\.(remove\w*|popFirst|popLast|subtract|filter|prefix|suffix|dropFirst)\b|\.count\s*[><]|\[[^\]]+\]\s*=\s*nil\b|=\s*(\[\s*:?\s*\]|Set|\w+\.(prefix|suffix)|\[\]))", text)
+        # 선언 줄의 초기값(= Set<String>())은 줄이는 곳이 아니다. 선언 줄을 빼고 찾는다.
+        rest = "\n".join(x for k, x in enumerate(lines) if k != i)
+        shrinks = re.search(r"\b" + n + r"\s*(\.(remove\w*|popFirst|popLast|subtract|filter|prefix|suffix|dropFirst)\b|\.count\s*[><]|\[[^\]]+\]\s*=\s*nil\b|=\s*(\[\s*:?\s*\]|Set|\w+\.(prefix|suffix)|\[\]))", rest)
         if grows and not shrinks:
             yield i + 1, f"`{m.group(1)}`에 계속 더하기만 하고 지우거나 상한을 두는 곳이 없습니다."
 
@@ -380,16 +383,75 @@ def _check_deprecated_in_extension(path, text, lines, code):
 
 
 # ABI-03: ABI 검사 workflow가 release 브랜치나 댓글로만 돌아 develop 대상 PR에서는 돌지 않음
-def _check_abi_workflow(path, text, lines, code):
-    on = next((i for i, l in enumerate(lines) if re.match(r"^on:\s*$", l)), None)
+def _workflow_triggers(lines):
+    """workflow의 맨 위 키 on:이 있는 줄 번호(0부터)와 이벤트 이름 집합. on:이 없으면 None.
+
+    값 하나(on: pull_request), 목록(on: [push, pull_request]), 중괄호({pull_request: …}),
+    블록 목록(- pull_request), 블록 키(pull_request:)를 모두 읽는다. 블록 키는 on: 바로 아래 단계만 본다.
+    """
+    on = next((i for i, l in enumerate(lines) if re.match(r"""^(on|"on"|'on')\s*:(\s|$)""", l)), None)
     if on is None:
-        return
-    block = []
+        return None
+    rest = re.sub(r"\s#.*$", "", lines[on].split(":", 1)[1]).strip()
+    if rest.startswith("["):
+        return on, set(re.findall(r"[\w-]+", rest))
+    if rest.startswith("{"):
+        # 바깥 중괄호 안에서 깊이 1의 키만 이벤트다
+        names, depth, word = set(), 0, ""
+        for ch in rest:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+            elif ch == ":" and depth == 1 and word.strip():
+                names.add(word.strip().strip("'\""))
+            if ch in "{[,}]:":
+                word = ""
+            else:
+                word += ch
+        return on, names
+    if rest:
+        return on, {rest.strip("'\"")}
+    names, indent = set(), None
     for l in lines[on + 1:]:
-        if l and not l.startswith((" ", "\t")):
+        if not l.strip() or l.lstrip().startswith("#"):
+            continue
+        if not l.startswith((" ", "\t")):
             break
-        block.append(l)
-    if not any(re.match(r"^\s+pull_request(_target)?\s*:", l) for l in block):
+        n = len(l) - len(l.lstrip())
+        if indent is None:
+            indent = n
+        if n != indent:
+            continue
+        m = re.match(r"\s*(?:-\s+)?([\w-]+)", l)
+        if m:
+            names.add(m.group(1))
+    return on, names
+
+
+def _abi_runs_on_pr(lines):
+    t = _workflow_triggers(lines)
+    return t is not None and bool(t[1] & {"pull_request", "pull_request_target"})
+
+
+def _abi_workflow_gone(root, path, remaining):
+    """ABI workflow를 지우거나 옮긴 PR. PR에서 도는 ABI workflow가 하나도 안 남으면 알린다."""
+    for p in remaining:
+        try:
+            lines = open(os.path.join(root, p), encoding="utf-8", errors="ignore").read().split("\n")
+        except OSError:
+            continue
+        if _abi_runs_on_pr(lines):
+            return
+    yield 1, "ABI 검사 workflow를 지우거나 검사 범위 밖으로 옮겼고, PR에서 도는 다른 ABI workflow가 없습니다. 공개 API가 바뀐 PR에서 자동으로 돌지 않습니다."
+
+
+def _check_abi_workflow(path, text, lines, code):
+    t = _workflow_triggers(lines)
+    if t is None:
+        return
+    on, names = t
+    if not names & {"pull_request", "pull_request_target"}:
         yield on + 1, "ABI 검사가 PR 댓글이나 수동 실행으로만 돕니다. 공개 API가 바뀐 PR에서 자동으로 돌지 않습니다."
         return
     for i, l in enumerate(lines):
@@ -492,7 +554,7 @@ RULES = [
     {"id": "ABI-02", "type": "abi", "level": "warning", "title": "deprecated 공개 메서드를 extension에 둠",
      "check": _check_deprecated_in_extension, "skip_files": SKIP},
     {"id": "ABI-03", "type": "abi", "level": "warning", "title": "ABI 검사 workflow가 develop 대상 PR에서 돌지 않음",
-     "check": _check_abi_workflow, "ext": [".yml", ".yaml"], "files": r"(^|/)\.github/workflows/[^/]*abi[^/]*\.ya?ml$"},
+     "check": _check_abi_workflow, "gone": _abi_workflow_gone, "ext": [".yml", ".yaml"], "files": r"(^|/)\.github/workflows/[^/]*abi[^/]*\.ya?ml$"},
     {"id": "ABI-04", "type": "abi", "level": "warning", "title": "CI가 Chat을 from:으로 받아 최소 버전으로 빌드하지 않음",
      "check": _check_min_version_ci, "ext": [".yml"], "files": r"(^|/)project\.yml$"},
     {"id": "ABI-04B", "type": "abi", "level": "warning", "title": "같은 소스로 배포하는 제품끼리 Chat 최소 버전이 다름",

@@ -274,9 +274,12 @@ def run_rule(r, path, text, lines, code):
                 if rx.search(l):
                     hits.append((i + 1, r["title"]))
     if r.get("unless"):
+        # 보호 조건은 주석과 문자열을 지운 코드에서 찾는다. `// TODO: isMainThread 확인`이나 문자열 속 글자는 보호가 아니다
+        # (ai-agent-ios #1078 Codex 리뷰). 주석 표시를 일부러 보호로 받는 규칙(unless_raw)과 Swift가 아닌 파일은 원문을 본다.
         ux, c = re.compile(r["unless"]), r["context"]
+        usrc = lines if r.get("unless_raw") or not path.endswith(".swift") else code
         hits = [h for h in hits
-                if not any(ux.search(lines[j]) for j in range(max(0, h[0] - 1 - c), min(len(lines), h[0] + c)))]
+                if not any(ux.search(usrc[j]) for j in range(max(0, h[0] - 1 - c), min(len(usrc), h[0] + c)))]
     return hits
 
 
@@ -297,6 +300,18 @@ RUBY_KEYWORDS = {"return", "when", "then", "do", "and", "or", "not", "if", "unle
                  "elsif", "yield", "begin"}
 
 
+def _ruby_assigned(code):
+    """Ruby 코드 조각에서 지역 변수가 되는 이름: 대입한 이름, 다중 대입(`files, extra = …`)의 이름, 블록 인자, 메서드 인자.
+    문자열 안의 `warn = 1`은 대입이 아니라서 문자열을 먼저 비운다."""
+    code = re.sub(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", "''", code)
+    names = set(re.findall(r"(?:^|[;\s(,])([a-z_]\w*)\s*(?:=(?![=~>])|\+=|-=|\|\|=|<<=)", code))
+    for group in re.findall(r"(?:^|[;(])\s*(\*?[a-z_]\w*(?:\s*,\s*\*?[a-z_]\w*)+)\s*=(?![=~>])", code):
+        names.update(re.findall(r"[a-z_]\w*", group))
+    for params in re.findall(r"\|([^|]*)\|", code) + re.findall(r"\bdef\s+[\w.?!]+\s*\(?([^)#]*)", code):
+        names.update(re.findall(r"[a-z_]\w*", params))
+    return names
+
+
 def _ruby_heredoc_here(before, local_vars):
     """Ruby에서 `<<` 바로 뒤에 이름이 붙은 자리가 heredoc인지. Ruby 해석기와 같은 기준으로 본다.
     값 자리(줄 처음, 대입, 괄호, 쉼표, `=>`, 연산자 뒤)와 메서드 인자 자리(`warn <<DOC`, `s.foo <<X`)는 heredoc이다.
@@ -304,6 +319,7 @@ def _ruby_heredoc_here(before, local_vars):
     b = before.rstrip()
     if not b:
         return True
+    local_vars = local_vars | _ruby_assigned(before)  # 같은 줄 앞에서 대입한 이름도 지역 변수다(`files = []; files <<x`)
     if b != before:  # `<<` 앞에 공백이 있음
         if b[-1] in "=(,[{:?|&!+-*/%<>~^;":
             return True
@@ -311,6 +327,8 @@ def _ruby_heredoc_here(before, local_vars):
         if not m:
             return False  # `)`, `]`, `}`, 따옴표, 숫자 같은 값 뒤
         word = m.group(2)
+        if not m.group(1) and b[:m.start()].endswith(("@", "$")):
+            return False  # `@files <<x`, `@@all <<x`, `$list <<x`: 인스턴스, 클래스, 전역 변수는 값이라 더하기다
         if word in RUBY_KEYWORDS:
             return True
         if m.group(1):
@@ -319,6 +337,10 @@ def _ruby_heredoc_here(before, local_vars):
             return False  # 상수는 값이다
         return word not in local_vars  # 지역 변수면 더하기, 아니면 메서드 호출의 인자
     return b[-1] in "=(,[{:?|&!+-*/%<>~^;"  # `a<<b`처럼 붙여 쓴 값 뒤는 더하기
+
+
+# YAML 값이 시작하는 자리: 줄 처음, `- ` 뒤, `key: ` 바로 뒤, 흐름 표기 `[`, `{`, `,` 바로 뒤. 앞에 글자가 더 있으면 값의 중간이다.
+YAML_VALUE_START = re.compile(r"\s*(?:-\s+)*(?:[^'\"#\s][^'\"#]*?:\s+(?:-\s+)*)?(?:!\S*\s+)?|.*[\[{,]\s*")
 
 
 def script_comment_lines(path, lines):
@@ -404,8 +426,8 @@ def script_comment_lines(path, lines):
                 q = l[i:i + 3]
                 i += 3
                 continue
-            if c in "'\"" and not (kind == "yaml" and not in_block and not re.fullmatch(r"(.*[\s:\-\[{,])?", l[:i])):
-                # YAML에서 따옴표는 값의 첫 글자일 때만 문자열을 연다. `it's` 같은 글자는 그냥 글자다.
+            if c in "'\"" and not (kind == "yaml" and not in_block and not YAML_VALUE_START.fullmatch(l[:i])):
+                # YAML에서 따옴표는 값의 첫 글자일 때만 문자열을 연다. `it's`나 `name: rock 'n roll`의 따옴표는 그냥 글자다.
                 q = c
             elif ruby and c == "%" and (pm := re.match(r"%([qQwWiI]?)([^\w\s])", l[i:])) and (
                     pm.group(1) or (pm.group(2) in "([{<" and _ruby_heredoc_here(l[:i], local_vars))):
@@ -451,9 +473,7 @@ def script_comment_lines(path, lines):
         heredoc = pending
         if ruby:
             code_part = l[:len(l) - len(cut)] if cut else l
-            local_vars.update(re.findall(r"(?:^|[;\s(,])([a-z_]\w*)\s*(?:=(?![=~>])|\+=|-=|\|\|=|<<=)", code_part))
-            for params in re.findall(r"\|([^|]*)\|", code_part) + re.findall(r"\bdef\s+[\w.?!]+\s*\(?([^)#]*)", code_part):
-                local_vars.update(re.findall(r"[a-z_]\w*", params))
+            local_vars.update(_ruby_assigned(code_part))
         out.append(cut if re.match(r"(#|//)\s*crash-rule:ignore\b", cut) else "")
         if kind == "yaml" and block is None and not q:
             code = (l[:len(l) - len(cut)] if cut else l).rstrip()
@@ -500,7 +520,7 @@ def _line_count(root, f):
         return 0
 
 
-def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None):
+def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None, gone=None):
     """base에서 갈라진 뒤 바뀐 줄. (added, touched) 두 dict를 돌려준다. 키는 파일, 값은 줄 번호(1부터) 집합.
 
     added   새로 들어오거나 바뀐 줄.
@@ -508,6 +528,7 @@ def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None):
     worktree=True면 커밋하지 않은 변경과 추적하지 않는 새 파일까지 넣는다.
     whole_if(원래 경로, 옮긴 경로)가 참인 이동은 옮긴 파일 전체를 바뀐 줄로 본다. 내용이 같은 이동은 hunk가 없어
     그대로 두면 검사에서 빠진다. SDK 안에서 옮긴 파일까지 전체로 보면 기준 목록의 기존 위반이 새 위반으로 나와서 나눈다.
+    gone에 리스트를 주면 지운 파일은 (경로, None), 옮긴 파일은 (원래 경로, 옮긴 경로)로 채운다.
     """
     pats = [f"*{e}" for e in exts]
     if worktree:
@@ -516,17 +537,23 @@ def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None):
     else:
         cmd = ["git", "-C", root, "-c", "core.quotePath=false", "diff", "-U0", f"{base}...HEAD", "--"] + pats
     out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
-    added, touched, cur, src = {}, {}, None, None
+    added, touched, cur, src, minus = {}, {}, None, None, None
     for l in out.split("\n"):
         if l.startswith("rename from "):
             src = _git_path(l[len("rename from "):])
         elif l.startswith("rename to ") and src is not None:
             dst = _git_path(l[len("rename to "):])
+            if gone is not None:
+                gone.append((src, dst))
             if whole_if and whole_if(src, dst):
                 added[dst] = set(range(1, _line_count(root, dst) + 1)); touched[dst] = set(added[dst])
             src = None
+        if l.startswith("--- "):
+            minus = _git_path(l[4:])
         if l.startswith("+++ "):
             p = _git_path(l[4:])
+            if p == "/dev/null" and gone is not None and minus and minus.startswith("a/"):
+                gone.append((minus[2:], None))
             cur = p[2:] if p.startswith("b/") else None
             if cur:
                 added.setdefault(cur, set()); touched.setdefault(cur, set())
@@ -545,6 +572,11 @@ def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None):
             n = _line_count(root, f)
             added[f] = set(range(1, n + 1)); touched[f] = set(added[f])
     return added, touched
+
+
+def _msg_key(msg):
+    """base 비교용 메시지. 줄 번호(`선언 12행`)는 위아래 줄이 바뀌면 달라지므로 뺀다."""
+    return re.sub(r"\d+", "", msg)
 
 
 def scope_filter(root, touched, base=None, rules=()):
@@ -572,11 +604,13 @@ def scope_filter(root, touched, base=None, rules=()):
                 if r.returncode == 0:
                     lines = r.stdout.split("\n")
                     code = _cached_strip(os.path.join(root, h["file"]), r.stdout, lines) if h["file"].endswith(".swift") else lines
-                    for n, *_ in run_rule(by_id[h["rule"]], h["file"], r.stdout, lines, code):
+                    for n, msg, *_ in run_rule(by_id[h["rule"]], h["file"], r.stdout, lines, code):
                         if 0 < n <= len(lines):
-                            texts.add(lines[n - 1].strip())
+                            texts.add((lines[n - 1].strip(), _msg_key(msg)))
             old[key] = texts
-        return h["text"].strip() in old[key]
+        # 줄 글자와 함께 메시지(변수 이름)도 비교한다. `a.removeAll(); b.removeAll()`에서 base에 a의 경고만 있었으면
+        # b의 보호를 지워 생긴 b의 경고는 base에 없던 경고다 (auth-ios #234, uikit-ios #1535, chat-ios #1891 리뷰).
+        return (h["text"].strip(), _msg_key(h["message"])) in old[key]
 
     def funcs(f):
         if f not in spans:
@@ -682,6 +716,24 @@ def baseline_growth(root, base, path):
              "message": f"기준 목록에 위반 {added}건이 새로 들어왔습니다. 새 위반은 기준 목록에 넣지 말고 코드를 고치거나 crash-rule:ignore에 이유를 적어 주세요."}]
 
 
+def gone_hits(root, rules, gone):
+    """지우거나 검사 범위 밖으로 옮긴 파일에 대한 규칙(`gone`이 있는 규칙)의 경고. 파일이 없어 scan()으로는 볼 수 없다."""
+    hits = []
+    for r in rules:
+        if "gone" not in r:
+            continue
+        for src, dst in gone:
+            if not rule_covers(r, src) or (dst is not None and rule_covers(r, dst)):
+                continue
+            remaining = [p for p in iter_files(root, rule_exts(r)) if rule_covers(r, p)]
+            for n, msg in r["gone"](root, src, remaining):
+                h = {"rule": r["id"], "type": r["type"], "level": r["level"], "file": src, "line": n, "text": "",
+                     "message": msg}
+                h["fp"] = fingerprint(h)
+                hits.append(h)
+    return hits
+
+
 def fingerprint(h):
     return hashlib.sha1(f'{h["rule"]}|{h["file"]}|{h["text"].strip()}'.encode()).hexdigest()[:16]
 
@@ -744,7 +796,8 @@ def main():
     exts = tuple(sorted({e for r in rules for e in rule_exts(r)}))
     # 검사 밖(Tests/ 등)에서 어떤 규칙의 범위로 옮겨 온 파일은 전체를 검사한다
     entering = lambda src, dst: any(rule_covers(r, dst) and not rule_covers(r, src) for r in rules)
-    added, touched = diff_lines(a.root, a.diff, exts, a.worktree, entering) if a.diff else (None, None)
+    gone = []
+    added, touched = diff_lines(a.root, a.diff, exts, a.worktree, entering, gone) if a.diff else (None, None)
     only = set(touched) if touched is not None else None
     if a.files:
         want = {os.path.normpath(f) for f in a.files.split(",") if f}
@@ -759,6 +812,7 @@ def main():
         hits = subtract_baseline(hits, load_baseline(a.baseline), keep or (lambda h: True))
     if keep:
         hits = [h for h in hits if keep(h)]
+    hits += gone_hits(a.root, rules, gone)
     if added is not None:
         # 검사하는 모든 확장자를 본다. yml, sh, xcconfig의 억제 주석도 규칙을 끄기 때문이다.
         hits += ignore_hits(a.root, added, known)

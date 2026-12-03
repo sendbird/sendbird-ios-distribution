@@ -212,11 +212,20 @@ def _check_range_two_reads(path, text, lines, code):
             yield i + 1, f"`{a.group(1)}`를 두 번 읽어 범위 `{lo}...{hi}`를 만듦. 사이에 값이 바뀌면 lowerBound > upperBound로 종료"
 
 
-# COUNT-08: cellForItemAt에서 dequeue하지 않은 UICollectionViewCell()이나 빈 supplementary view를 돌려줌
+# COUNT-08: cellForItemAt, supplementary view 콜백, diffable data source provider에서 dequeue하지 않은
+# UICollectionViewCell()이나 빈 supplementary view를 돌려줌
 def _check_undequeued_cell(path, text, lines, code):
     for i, l in enumerate(code):
-        if re.search(r"\breturn\s+(UICollectionViewCell|UICollectionReusableView)\s*\(\s*\)", l):
-            yield i + 1, "dequeue하지 않은 셀을 돌려줌. UICollectionView는 NSInternalInconsistencyException으로 종료"
+        if not re.search(r"\breturn\s+(UICollectionViewCell|UICollectionReusableView)\s*\(\s*\)", l):
+            continue
+        # collectionView가 셀을 받는 자리에서만 본다. 셀을 만들어 돌려주는 일반 함수는 dequeue할 필요가 없다.
+        start = _func_start(code, i)
+        head = "\n".join(code[start:i + 1]).split("{")[0]
+        if not (re.search(r"\bcellForItemAt\b|\bviewForSupplementaryElementOfKind\b", head)
+                or re.search(r"\bUICollectionViewDiffableDataSource\b|\bsupplementaryViewProvider\b|\bcellProvider\b",
+                             "\n".join(code[start:i + 1]))):
+            continue
+        yield i + 1, "dequeue하지 않은 셀을 돌려줌. UICollectionView는 NSInternalInconsistencyException으로 종료"
 
 
 # COUNT-09: reloadRows나 reloadItems를 부르기 전에 화면 개수와 데이터 개수를 비교하지 않음

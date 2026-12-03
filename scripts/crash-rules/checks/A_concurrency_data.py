@@ -16,6 +16,8 @@ SYNC_OPEN = re.compile(
 TYPE_OPEN = re.compile(r"\b(class|struct|enum|extension|actor|protocol)\b[^{]*$")
 FUNC_OPEN = re.compile(r"(\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bdeinit\b|\bsubscript\b|\bget\b|\bset\b|\bdidSet\b|\bwillSet\b|\bvar\b[^=]*:)[^{]*$")
 CTRL_OPEN = re.compile(r"^\s*(\}\s*)?(if|guard|for|while|switch|else|do|catch|repeat|defer|case|default)\b")
+# Task { … }와 Task.detached { … }. 안의 코드는 바깥 큐나 잠금이 끝난 뒤 다른 스레드에서 돈다.
+TASK_OPEN = re.compile(r"\bTask(\.detached)?\s*(<[^>{]*>)?\s*(\([^{]*\))?\s*$")
 LOCK_CALL = re.compile(r"\b\w*([lL]ock|[mM]utex)\w*\.lock\(\)")
 UNLOCK_CALL = re.compile(r"\.unlock\(\)")
 VALUE_TYPES = {"Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
@@ -31,6 +33,7 @@ class Blocks:
         self.start = []    # 줄 시작 시점의 스택 사본
         self.events = []   # 줄 안의 (열, "push", kind) / (열, "pop")
         self.locked = []   # 줄이 lock()과 unlock() 사이인지
+        self.lock_depth = []  # 가장 안쪽 lock()을 부른 곳의 블록 깊이. 잠금 밖이면 None
         stack, lock_depths = [], []
         prev = ""
         for i, line in enumerate(code):
@@ -39,6 +42,7 @@ class Blocks:
             if LOCK_CALL.search(line):
                 lock_depths.append(len(stack))
             self.locked.append(bool(lock_depths))
+            self.lock_depth.append(lock_depths[-1] if lock_depths else None)
             for c, ch in enumerate(line):
                 if ch == "{":
                     head = line[:c]
@@ -68,6 +72,9 @@ class Blocks:
 
     @staticmethod
     def _kind(head, stack, prev=""):
+        t = TASK_OPEN.search(head)
+        if t:
+            return "task_detached" if t.group(1) else "task"
         if SYNC_OPEN.search(head) and not re.search(r"\.global\s*\([^{]*$", head):
             return "sync"
         if TYPE_OPEN.search(head) and not re.search(r"\bin\s*$", head):
@@ -101,16 +108,21 @@ class Blocks:
         if col is None:
             col = len(self.code[i])
         st = self.stack_at(i, col)
-        if self.locked[i]:
+        # Task 안은 바깥 큐와 잠금이 지켜 주지 않는다. 가장 안쪽 Task 앞의 sync와 lock()은 보호로 치지 않는다.
+        # Task {}는 둘러싼 actor를 물려받고 Task.detached {}는 물려받지 않는다.
+        t = max((n for n, k in enumerate(st) if k in ("task", "task_detached")), default=-1)
+        if self.locked[i] and self.lock_depth[i] > t:
             return True
+        actor_from = t + 1 if t >= 0 and st[t] == "task_detached" else 0
         # 함수에만 붙은 actor 표시는 보호로 치지 않는다. 그 함수가 고치는 필드를 actor 밖에서 읽을 수 있다(DeskTicket.update).
-        return any(k in ("sync", "type_main", "type_actor") for k in st)
+        return (any(k == "sync" for k in st[t + 1:])
+                or any(k in ("type_main", "type_actor") for k in st[actor_from:]))
 
     def in_init(self, i, col=0):
         return "init" in self.stack_at(i, col)
 
     def in_closure(self, i, col=0):
-        return "closure" in self.stack_at(i, col)
+        return any(k in ("closure", "task", "task_detached") for k in self.stack_at(i, col))
 
     def depth(self, i):
         return len(self.start[i])
@@ -613,7 +625,7 @@ SKIP_A_UI_MODULE = SKIP_A_UI.replace("|Views?|", "|Views?|ViewData|Module|")
 RULES = [
     {"id": "FIELD-01", "type": "field", "level": "warning",
      "title": "로그 보간에 chat 채널 객체를 통째로 넣음 (description이 채널 전체를 인코딩)",
-     "check": _check_log_model, "unless": r"safeDescription|crash-rule-ok"},
+     "check": _check_log_model, "unless": r"safeDescription|crash-rule-ok", "unless_raw": True},
     {"id": "FIELD-02", "type": "field", "level": "warning",
      "title": "update(with:) 계열 함수가 잠금 없는 참조형 저장 필드를 바꿔 끼움",
      "skip_files": SKIP_A_UI_MODULE.replace("|ViewData|", "|ViewData|ViewModel|PropertyWrapper|Localization|Cells|Components|Util|")[:-len("|Window\\.swift$")] + r"|Window\.swift$|Params\.swift$|MarkdownUI/|Deprecated/|PropertyWrappers/",

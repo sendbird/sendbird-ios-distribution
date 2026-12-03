@@ -328,7 +328,7 @@ RULES = [
     {"id": "INPUT-03", "type": "input", "level": "warning", "title": "외부 부동소수 값을 범위 확인 없이 Int로 바꿈",
      "files": SDK, "skip_files": SKIP, "raw": True,
      "regex": r"\b(U?Int)(8|16|32|64)?\(\s*\(?\s*(?!proto\.)[\w\.\$\?]*(\.width|\.height|[dD]elaySeconds|timeIntervalSince1970)\b",
-     "unless": r"isFinite|isNaN|//.*crash-rule"},
+     "unless": r"isFinite|isNaN|//.*crash-rule", "unless_raw": True},
     # INPUT-04: 초 단위 대기 시간을 UInt64 나노초로 곱해 바꿈. 값이 크거나 NaN이면 종료
     {"id": "INPUT-04", "type": "input", "level": "warning", "title": "대기 시간을 상한 없이 UInt64 나노초로 바꿈",
      "files": SDK, "skip_files": SKIP,

@@ -48,6 +48,8 @@ CONFIG_ARG = re.compile(r"--config[ =]+(['\"]?)" + re.escape(LINT_FILE) + r"\1(\
 #   `echo echo child_config: …`(출력이 `echo child_config: …`), `printf child_config: …`(파일 이름을 버림),
 #   `echo child_config: … # >> .swiftlint.yml`(주석), `echo child_config: …; echo noop >> .swiftlint.yml`(다른 명령),
 #   `printf '# child_config: …'`, `printf '  child_config: …'`(주석이나 들여쓴 줄)
+# printf는 형식의 %s, %b, %c, 숫자 변환과 폭, 정밀도, `--`를 셸처럼 적용한다. `%.0s`(빈 글자)나 `%60s`(들여쓰기)는 연결이 아니고,
+# `printf '%b' '\nchild_config: …\n'`은 연결이다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1077과 #1078 리뷰).
 SH_OPS = ("&>>", "&&", "||", ";;", ">>", "&>", ">|", ">&", "<&", "<<", ";", "&", "|", "(", ")", "<", ">")
 SH_SPLIT = {"&&", "||", ";;", ";", "&", "|", "(", ")"}
 SH_STDOUT = {">", ">>", ">|", "&>", "&>>", ">&"}
@@ -118,24 +120,76 @@ def _unescape(s):
     return re.sub(r"\\(.)", lambda m: SH_ESC.get(m.group(1), m.group(0)), s)
 
 
+def _escape(s, i, b_arg=False):
+    """s[i]의 백슬래시 이스케이프 하나를 풀어 (글자, 다음 위치, 멈춤)을 돌려준다.
+    형식 문자열은 \\NNN, %b 인자는 \\0NNN이 8진수다. %b 인자의 \\c는 그 뒤 출력을 모두 멈춘다."""
+    c = s[i + 1]
+    if b_arg and c == "c":
+        return "", i + 2, True
+    m = re.match(r"0[0-7]{0,3}" if b_arg else r"[0-7]{1,3}", s[i + 1:])
+    if m:
+        digits = m.group(0)[1:] if b_arg else m.group(0)
+        return chr(int(digits or "0", 8) & 0xFF), i + 1 + len(m.group(0)), False
+    esc = {"a": "\a", "b": "\b", "f": "\f", "v": "\v"}
+    return SH_ESC.get(c, esc.get(c, "\\" + c)), i + 2, False
+
+
 def _printf(fmt, args):
-    """printf가 출력할 글자. 형식의 %s 같은 자리에 인자를 넣고, 인자가 남으면 형식을 다시 쓴다. 자리가 없으면 인자는 버린다."""
+    """printf가 출력할 글자. 모르는 형식이면 None.
+
+    %s, %b, %c와 숫자 변환에 플래그(-), 폭, 정밀도를 적용한다. 인자가 남으면 형식을 처음부터 다시 쓰고,
+    자리가 없으면 인자는 버린다. %b는 인자의 이스케이프를 풀고, 인자의 \\c는 그 뒤 출력을 모두 멈춘다.
+    """
     args, out = list(args), []
     while True:
-        used, buf, i = False, [], 0
+        used, i = False, 0
         while i < len(fmt):
-            m = re.match(r"%[-+ #0]*\d*(?:\.\d+)?([a-zA-Z%])", fmt[i:]) if fmt[i] == "%" else None
-            if m:
-                buf.append("%" if m.group(1) == "%" else (args.pop(0) if args else ""))
-                used = used or m.group(1) != "%"
+            if fmt[i] == "%":
+                m = re.match(r"%([-+ #0]*)(\d*)(?:\.(\d*))?([a-zA-Z%])", fmt[i:])
+                if not m:
+                    return None
+                flags, width, prec, conv = m.groups()
                 i += len(m.group(0))
+                if conv == "%":
+                    out.append("%")
+                    continue
+                used = True
+                a = args.pop(0) if args else ""
+                stop = False
+                if conv == "s":
+                    v = a
+                elif conv == "b":
+                    buf, j = [], 0
+                    while j < len(a):
+                        if a[j] == "\\" and j + 1 < len(a):
+                            ch, j, stop = _escape(a, j, b_arg=True)
+                            if stop:
+                                break
+                            buf.append(ch)
+                        else:
+                            buf.append(a[j])
+                            j += 1
+                    v = "".join(buf)
+                elif conv == "c":
+                    v = a[:1]
+                elif conv in "diouxXeEfFgGaA":
+                    # 숫자로 바꾼 값은 child_config 줄이 될 수 없다. 길이만 맞으면 된다.
+                    v = "0"
+                else:
+                    return None
+                if prec is not None and conv in "sb":
+                    v = v[:int(prec or "0")]
+                if width:
+                    v = v.ljust(int(width)) if "-" in flags else v.rjust(int(width))
+                out.append(v)
+                if stop:
+                    return "".join(out)
             elif fmt[i] == "\\" and i + 1 < len(fmt):
-                buf.append(SH_ESC.get(fmt[i + 1], fmt[i:i + 2]))
-                i += 2
+                ch, i, _ = _escape(fmt, i)
+                out.append(ch)
             else:
-                buf.append(fmt[i])
+                out.append(fmt[i])
                 i += 1
-        out.append("".join(buf))
         if not (used and args):
             return "".join(out)
 
@@ -162,8 +216,13 @@ def _appended_outputs(cmd):
     if not words or not stdout or stdout[0] != ">>" or os.path.basename(stdout[1] or "") != ".swiftlint.yml":
         return []
     prog, rest = os.path.basename(words[0]), words[1:]
-    if prog == "printf" and rest:
-        return [_printf(rest[0], rest[1:])]
+    if prog == "printf":
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        if not rest or rest[0].startswith("-"):
+            return []  # printf -v 같은 옵션은 표준 출력에 쓰지 않거나 셸마다 다르다
+        text = _printf(rest[0], rest[1:])
+        return [text] if text is not None else []
     if prog != "echo":
         return []
     flags = ""

@@ -42,9 +42,12 @@ def _db_close_keeps_pointer(path, text, lines, code):
         body = code[f[0]:f[1] + 1]
         prop = None
         bind = re.search(r"\b(?:guard|if)\s+let\s+" + re.escape(arg) + r"\s*=\s*(?:self\.)?(\w+)\b", "\n".join(body))
+        # 축약 binding(guard let database else, if let database {)은 바깥의 같은 이름을 꺼낸 것이라 지역 선언이 아니다
+        own = re.sub(r"\b(?:guard|if|while)\s+(?:let|var)\s+" + re.escape(arg) + r"\s*(?=else\b|\{|,)", "",
+                     "\n".join(body))
         if bind:
             prop = bind.group(1)
-        elif re.search(r"\b(?:let|var)\s+" + re.escape(arg) + r"\b", "\n".join(body)):
+        elif re.search(r"\b(?:let|var)\s+" + re.escape(arg) + r"\b", own):
             continue                     # 함수 안에서 만든 지역 포인터 (열기 실패 경로)
         elif re.search(r"^\s*(?:(?:private|fileprivate|internal|public|package)(?:\(set\))?\s+)*var\s+" + re.escape(arg) + r"\b",
                        "\n".join(code), re.M):
