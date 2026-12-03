@@ -100,20 +100,28 @@ def _types(code):
     return spans
 
 
+_GENERIC = re.compile(r"<[\w\s.,:?!\[\]<>]*>")
+
+
 def _split_top(text):
-    """괄호 바깥의 쉼표로 나눈다. `() -> Void`의 `>`는 꺾쇠로 세지 않는다."""
-    parts, depth, cur, prev = [], 0, "", ""
-    for c in text:
-        if c in "([" or (c == "<"):
+    """괄호, 대괄호, 중괄호(클로저)와 제네릭 꺾쇠 바깥의 쉼표로 나눈다. `<`는 이름 바로 뒤에 붙고 짝 `>`까지 타입 글자만
+    있을 때만 꺾쇠로 센다. `count < 3` 같은 비교식과 `() -> Void`의 `>`는 세지 않는다
+    (chat-ios #1891, sendbird-ios-distribution #151 Damon 리뷰)."""
+    parts, depth, angle, cur = [], 0, 0, ""
+    for k, c in enumerate(text):
+        if c in "([{":
             depth += 1
-        elif c in ")]" or (c == ">" and prev != "-"):
+        elif c in ")]}":
             depth -= 1
-        if c == "," and depth == 0:
+        elif c == "<" and k and (text[k - 1].isalnum() or text[k - 1] == "_") and _GENERIC.match(text, k):
+            angle += 1
+        elif c == ">" and angle and text[k - 1] != "-":
+            angle -= 1
+        if c == "," and depth == 0 and angle == 0:
             parts.append(cur)
             cur = ""
         else:
             cur += c
-        prev = c
     if cur.strip():
         parts.append(cur)
     return parts
@@ -163,8 +171,13 @@ def _decls(code):
 
 def _fits(decl, code, j, name):
     """j번째 줄의 name(...) 호출이 decl의 인자 이름표와 맞는지. 호출을 다 읽지 못하면 맞는 것으로 본다."""
-    m = re.search(r"(\bself\??\.|(^|[^\.\w]))" + re.escape(name) + r"\(", code[j])
-    text, after = _paren_text(code, j, m.end() - 1, limit=1)
+    # 한 줄에 `run(1); run()`처럼 호출이 여럿이면 하나라도 맞으면 잇는다 (desk-ios #107 Damon 리뷰).
+    return any(_fits_at(decl, code, j, m.end() - 1)
+               for m in re.finditer(r"(\bself\??\.|(^|[^\.\w]))" + re.escape(name) + r"\(", code[j]))
+
+
+def _fits_at(decl, code, j, col):
+    text, after = _paren_text(code, j, col, limit=1)
     if text is None or after.lstrip().startswith("{"):
         return True  # 여러 줄 호출이나 뒤따르는 클로저 인자
     labels = []

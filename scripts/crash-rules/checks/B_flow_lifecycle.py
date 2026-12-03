@@ -135,6 +135,7 @@ def _first_run(code, name, ej, ec, e, stored, seen=frozenset()):
     - `let saved = name`처럼 다른 이름에 복사만 한 것은 실행이 아니다. 복사본이 처음 도는 자리를 따른다.
     - `prepare(completion: nil)`처럼 `(`나 `,` 바로 뒤의 `name:`은 인자 이름표다.
     - 다른 저장 클로저 안에서 쓴 것은 그 클로저가 처음 도는 자리에서 돈다.
+    - `.perform()`이 아닌 멤버 접근(`isCancelled`, `notify`, `cancel`)은 실행이 아니다.
     (auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078 Damon 리뷰)"""
     seen = seen | {name}
     rx = re.compile(r"(?<![\w.])(?:self\.)?" + re.escape(name) + r"\b(?!\s*=[^=])")
@@ -145,6 +146,11 @@ def _first_run(code, name, ej, ec, e, stored, seen=frozenset()):
                 continue
             before, after = code[j][:m.start()], code[j][m.end():]
             if re.match(r"\s*:", after) and re.search(r"[(,]\s*$", before):
+                continue
+            # `item.isCancelled`, `item.notify(...)`, `item.cancel()`처럼 `.perform()`이 아닌 멤버 접근은 실행이 아니다
+            # (sendbird-ios-distribution #151, chat-ios #1891 Damon 리뷰).
+            mem = re.match(r"\s*[?!]?\s*\.\s*(\w+)", after)
+            if mem and mem.group(1) != "perform":
                 continue
             outer = [x for x in stored if _inside([x], j, m.start())]
             if outer:

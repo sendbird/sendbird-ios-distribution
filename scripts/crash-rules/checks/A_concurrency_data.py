@@ -139,7 +139,9 @@ def _prev_attr(code, i):
     """선언 줄과 바로 윗줄의 attribute 문자열. 주석과 문자열을 지운 code로 본다. `// @SBAAtomic`처럼 주석으로 막은
     래퍼는 보호가 아니다 (ai-agent-ios #1078 Codex 리뷰)."""
     s = code[i]
-    if i > 0:
+    # 윗줄은 attribute만 있을 때만 이 선언의 것이다. `@SBAAtomic private var count = 0`처럼 윗줄이 다른 선언이면
+    # 그 attribute는 윗줄 선언의 보호다 (ai-agent-ios #1078 Codex 리뷰).
+    if i > 0 and re.fullmatch(r"\s*(?:@[\w.]+(?:\([^)]*\))?\s*)+", code[i - 1]):
         s = code[i - 1] + " " + s
     return s
 
