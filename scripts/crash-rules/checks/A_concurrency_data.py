@@ -414,11 +414,9 @@ def _check_static_var(path, text, lines, code):
         # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
         # 선언 줄(과 attribute가 있는 윗줄)도 함께 넘긴다. PR이 선언의 보호(@Atomic, nonisolated(unsafe))만 지워도
         # diff 범위가 쓰는 줄의 경고를 버리지 않는다.
-        # 윗줄은 attribute(`@…`)일 때만 넘긴다. 윗줄의 일반 주석만 고친 PR이 기존 경고를 새 경고처럼 내지 않게 한다.
-        # 윗줄의 `@InternalAtomic`을 지우면 diff가 지운 자리 다음 줄(선언 줄)을 바뀐 줄로 넣어 선언 줄로 잡힌다.
-        decl = {i + 1}
-        if i > 0 and lines[i - 1].lstrip().startswith("@"):
-            decl.add(i)
+        # 윗줄은 지금 무엇이든 넘긴다. `@InternalAtomic`을 빈 줄이나 주석으로 바꾼 PR도 잡아야 하기 때문이다.
+        # 윗줄의 일반 주석만 고친 PR은 scan.py가 base에도 같은 경고가 있는지 보고 걸러 낸다.
+        decl = {i + 1, i} if i > 0 else {i + 1}
         for k in writes:
             yield k + 1, f"잠금 없는 static var {name}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl
 
@@ -481,10 +479,16 @@ def _check_shared_collection(path, text, lines, code):
                 continue
             if re.search(r"\b(let|var)\s+" + n + r"\b", l):
                 continue
-            writes.setdefault(n, []).append(i + 1)
-    # 변수마다 선언 줄에 한 번만 알린다. 메시지에 잠금 밖 쓰기 줄을 적는다.
+            if i + 1 not in writes.setdefault(n, []):
+                writes[n].append(i + 1)
+    # 잠금 밖에서 쓰는 줄마다 알린다. 선언 줄에 한 번만 알리면 메서드에 쓰기를 새로 더한 PR에서
+    # 선언 줄이 바뀌지 않아 diff 범위에 가려진다 (ai-agent-ios #1078 Codex 리뷰).
+    # SHARED-01처럼 선언 줄과 그 윗줄도 함께 넘겨, 선언의 보호만 지운 PR도 쓰는 줄의 경고를 낸다.
     for n, ws in sorted(writes.items(), key=lambda kv: names[kv[0]]):
-        yield names[n] + 1, f"공유 객체의 컬렉션 {n}을 잠금 없이 고칩니다 (줄 {', '.join(map(str, ws[:6]))})"
+        i = names[n]
+        decl = {i + 1, i} if i > 0 else {i + 1}
+        for w in ws:
+            yield w, f"공유 객체의 컬렉션 {n}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl
 
 
 # SHARED-04: 여러 스레드가 쓰는 큐, 세션, 잠금, 중복 제거기를 lazy var로 만듦 (처음 접근이 겹치면 둘이 생김)

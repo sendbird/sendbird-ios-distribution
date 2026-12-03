@@ -190,7 +190,7 @@ def block_end(code, start):
     return None
 
 
-FUNC_RE = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|fileprivate|internal|open|override|static|class|final|mutating|nonisolated|convenience|required|@objc|dynamic)\s+)*"
+FUNC_RE = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|fileprivate|internal|package|open|override|static|class|final|mutating|nonmutating|nonisolated|convenience|required|@objc|dynamic|(?:private|fileprivate|internal|package|public)\(set\))\s+)*"
                      r"(?:func\s+(?P<name>[^\s(<]+)|(?P<init>init)[?!]?\s*[(<]|(?P<deinit>deinit)\b|(?P<sub>subscript)\s*\(|(?:var|let)\s+(?P<prop>\w+)\s*:[^=]*\{\s*$)")
 
 
@@ -293,6 +293,34 @@ def _python_comment_lines(lines):
     return out
 
 
+RUBY_KEYWORDS = {"return", "when", "then", "do", "and", "or", "not", "if", "unless", "while", "until", "in", "else",
+                 "elsif", "yield", "begin"}
+
+
+def _ruby_heredoc_here(before, local_vars):
+    """Ruby에서 `<<` 바로 뒤에 이름이 붙은 자리가 heredoc인지. Ruby 해석기와 같은 기준으로 본다.
+    값 자리(줄 처음, 대입, 괄호, 쉼표, `=>`, 연산자 뒤)와 메서드 인자 자리(`warn <<DOC`, `s.foo <<X`)는 heredoc이다.
+    값 뒤(`)`, `]`, 문자열, 숫자, 상수)나 지역 변수 뒤(`list = []` 다음의 `list <<item`)는 배열에 더하기다."""
+    b = before.rstrip()
+    if not b:
+        return True
+    if b != before:  # `<<` 앞에 공백이 있음
+        if b[-1] in "=(,[{:?|&!+-*/%<>~^;":
+            return True
+        m = re.search(r"(\.)?([A-Za-z_]\w*[?!]?)$", b)
+        if not m:
+            return False  # `)`, `]`, `}`, 따옴표, 숫자 같은 값 뒤
+        word = m.group(2)
+        if word in RUBY_KEYWORDS:
+            return True
+        if m.group(1):
+            return True  # `s.foo <<X`: 메서드 호출의 인자
+        if word[0].isupper():
+            return False  # 상수는 값이다
+        return word not in local_vars  # 지역 변수면 더하기, 아니면 메서드 호출의 인자
+    return b[-1] in "=(,[{:?|&!+-*/%<>~^;"  # `a<<b`처럼 붙여 쓴 값 뒤는 더하기
+
+
 def script_comment_lines(path, lines):
     """.swift가 아닌 파일에서 줄마다 억제 주석만 남긴다. 문자열 안의 글자는 주석으로 보지 않는다.
     xcconfig는 //부터, 나머지(yml, sh, py, podspec)는 줄 처음이나 공백 뒤의 #부터 주석이다.
@@ -314,6 +342,8 @@ def script_comment_lines(path, lines):
     else:
         kind = "sh"
     ruby = path.endswith((".podspec", ".rb"))
+    local_vars = set()  # Ruby: 지금까지 대입한 지역 변수와 블록, 메서드 인자 이름
+    pct = None  # Ruby 퍼센트 문자열 `%q(…)`, `%w[…]`: (여는 글자, 닫는 글자, 깊이). 여러 줄로 이어진다
     out = []
     block_of = [None] * len(lines)  # YAML 블록 문자열 안의 줄이면 그 블록을 연 줄 번호
     q = None        # 줄을 넘어 이어질 수 있는 여는 따옴표 (세 따옴표 포함)
@@ -336,6 +366,17 @@ def script_comment_lines(path, lines):
         i, cut, pending = 0, "", None
         while i < len(l):
             c = l[i]
+            if pct:
+                o, cl, depth = pct
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == o and o != cl:
+                    pct = (o, cl, depth + 1)
+                elif c == cl:
+                    pct = None if depth == 1 else (o, cl, depth - 1)
+                i += 1
+                continue
             if q:
                 if len(q) == 3:
                     if l.startswith(q, i):
@@ -362,7 +403,16 @@ def script_comment_lines(path, lines):
             if c in "'\"" and not (kind == "yaml" and not in_block and not re.fullmatch(r"(.*[\s:\-\[{,])?", l[:i])):
                 # YAML에서 따옴표는 값의 첫 글자일 때만 문자열을 연다. `it's` 같은 글자는 그냥 글자다.
                 q = c
-            elif (kind == "xcconfig" and l.startswith("//", i)) or (kind != "xcconfig" and c == "#" and (i == 0 or l[i - 1] in " \t")):
+            elif ruby and c == "%" and (pm := re.match(r"%([qQwWiI]?)([^\w\s])", l[i:])) and (
+                    pm.group(1) or (pm.group(2) in "([{<" and _ruby_heredoc_here(l[:i], local_vars))):
+                # `%q(…)`, `%w[…]`는 문자열이다. 글자 없는 `%(…)`는 값 자리에서만 문자열이고, `a % (b)`는 나머지 연산이다.
+                o = pm.group(2)
+                pct = (o, {"(": ")", "[": "]", "{": "}", "<": ">"}.get(o, o), 1)
+                i += len(pm.group(0))
+                continue
+            elif (kind == "xcconfig" and l.startswith("//", i)) or (
+                    kind != "xcconfig" and c == "#" and (ruby or i == 0 or l[i - 1] in " \t")):
+                # Ruby는 문자열 밖의 #이면 어디서든 주석이다(`'1.0'# …`). 셸과 YAML은 줄 처음이나 공백 뒤의 #만 주석이다.
                 cut = l[i:]
                 break
             elif kind == "sh" and not ruby and not arith and l.startswith("((", i):
@@ -375,13 +425,11 @@ def script_comment_lines(path, lines):
                 continue
             elif kind == "sh" and not arith and pending is None and l.startswith("<<", i) and (i == 0 or l[i - 1] != "<"):
                 # podspec(Ruby): `<<~`와 `<<-` 뒤에 붙여 쓴 이름은 언제나 heredoc이다(`<<~description`, `<<~"release-notes"`).
-                # 기호 없는 `<<name`은 값이 올 자리(줄 처음, `=`, `(`, `,` 등 뒤)에서만 heredoc이다. `list << item`은 배열에 더하기다.
+                # 기호 없는 `<<name`은 _ruby_heredoc_here가 자리를 보고 정한다. `<<` 뒤에 공백이 있으면(`list << item`) 언제나 더하기다.
                 # 따옴표로 감싼 이름에는 `-` 같은 글자도 올 수 있다.
                 m = re.match(r"<<([-~]?)(?:(['\"])(.+?)\2|()([A-Za-z_]\w*))", l[i:])
-                if ruby and m and not m.group(1):
-                    before = l[:i].rstrip()
-                    if not (before == "" or before[-1] in "=(,[{:?|&!" or re.search(r"\b(return|when|then|puts|print)$", before)):
-                        m = None
+                if ruby and m and not m.group(1) and not _ruby_heredoc_here(l[:i], local_vars):
+                    m = None
                 if not ruby and m is None:
                     m = re.match(r"<<(-?)\s+(?:(['\"])(.+?)\2|()([A-Za-z_]\w*))", l[i:])  # 셸은 `<< EOF`처럼 띄어 써도 된다
                 if m:
@@ -392,6 +440,11 @@ def script_comment_lines(path, lines):
         if kind == "xcconfig" or in_block or (kind == "py" and q and len(q) == 1):
             q = None  # 한 줄 문자열이나 블록 안의 따옴표는 줄 끝에서 끝난다
         heredoc = pending
+        if ruby:
+            code_part = l[:len(l) - len(cut)] if cut else l
+            local_vars.update(re.findall(r"(?:^|[;\s(,])([a-z_]\w*)\s*(?:=(?![=~>])|\+=|-=|\|\|=|<<=)", code_part))
+            for params in re.findall(r"\|([^|]*)\|", code_part) + re.findall(r"\bdef\s+[\w.?!]+\s*\(?([^)#]*)", code_part):
+                local_vars.update(re.findall(r"[a-z_]\w*", params))
         out.append(cut if re.match(r"(#|//)\s*crash-rule:ignore\b", cut) else "")
         if kind == "yaml" and block is None and not q:
             code = (l[:len(l) - len(cut)] if cut else l).rstrip()
@@ -485,10 +538,36 @@ def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None):
     return added, touched
 
 
-def scope_filter(root, touched):
+def scope_filter(root, touched, base=None, rules=()):
     """diff 모드에서 위반을 볼지 정하는 함수. 걸린 줄이 바뀌었거나, 그 줄을 감싼 함수 안이 바뀌거나 지워졌으면 본다.
-    .swift가 아닌 파일은 파일이 바뀌었으면 모두 본다(ABI-03처럼 파일 전체의 조건을 보는 규칙)."""
+    .swift가 아닌 파일은 파일이 바뀌었으면 모두 본다(ABI-03처럼 파일 전체의 조건을 보는 규칙).
+    위반이 기대는 다른 줄(also, 예: 쓰기 경고의 변수 선언과 윗줄)만 바뀐 경우에는 base에 같은 위반이 없을 때만 본다.
+    선언 윗줄의 `@InternalAtomic`을 주석으로 바꾼 PR은 잡고, 윗줄의 주석만 고친 PR은 기존 경고를 새로 내지 않는다."""
     spans = {}
+    by_id = {r["id"]: r for r in rules}
+    mb = []
+    old = {}
+
+    def in_base(h):
+        if base is None or h["rule"] not in by_id:
+            return False
+        if not mb:
+            r = subprocess.run(["git", "-C", root, "merge-base", base, "HEAD"], capture_output=True, text=True)
+            mb.append(r.stdout.strip() if r.returncode == 0 else "")
+        key = (h["file"], h["rule"])
+        if key not in old:
+            texts = set()
+            if mb[0]:
+                r = subprocess.run(["git", "-C", root, "show", f"{mb[0]}:{h['file']}"], capture_output=True, text=True,
+                                   encoding="utf-8", errors="ignore")
+                if r.returncode == 0:
+                    lines = r.stdout.split("\n")
+                    code = _cached_strip(os.path.join(root, h["file"]), r.stdout, lines) if h["file"].endswith(".swift") else lines
+                    for n, *_ in run_rule(by_id[h["rule"]], h["file"], r.stdout, lines, code):
+                        if 0 < n <= len(lines):
+                            texts.add(lines[n - 1].strip())
+            old[key] = texts
+        return h["text"].strip() in old[key]
 
     def funcs(f):
         if f not in spans:
@@ -506,11 +585,11 @@ def scope_filter(root, touched):
             return False
         if not h["file"].endswith(".swift") or h["line"] in t:
             return True
-        # 위반이 기대는 다른 줄(예: 쓰기 경고의 변수 선언)이 바뀌었어도 본다
-        if any(x in t for x in h.get("also", ())):
-            return True
         fn = enclosing_function(None, h["line"], funcs(h["file"]))
-        return bool(fn) and any(fn[1] <= x <= fn[2] for x in t)
+        if fn and any(fn[1] <= x <= fn[2] for x in t):
+            return True
+        # 위반이 기대는 다른 줄(예: 쓰기 경고의 변수 선언)이 바뀌었으면, base에 없던 위반일 때 본다
+        return any(x in t for x in h.get("also", ())) and not in_base(h)
     return keep
 
 
@@ -666,7 +745,7 @@ def main():
         open(a.write_baseline, "w").write(baseline_text(hits))
         print(f"기준 목록에 {len(hits)}건을 적었습니다: {a.write_baseline}")
         return
-    keep = scope_filter(a.root, touched) if touched is not None else None
+    keep = scope_filter(a.root, touched, a.diff, rules) if touched is not None else None
     if a.baseline:
         hits = subtract_baseline(hits, load_baseline(a.baseline), keep or (lambda h: True))
     if keep:
