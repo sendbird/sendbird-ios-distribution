@@ -399,16 +399,26 @@ def _check_static_var(path, text, lines, code):
             continue
         if b.protected(i):
             continue
-        # 선언 줄의 예외(nonisolated(unsafe), 잠금)는 여기서 본다. 규칙의 unless는 알리는 줄(쓰는 줄)에 걸리기 때문이다.
-        if re.search(r"NSLock|\.sync\s*\{|withLock|nonisolated\(unsafe\)", lines[i]):
+        # 선언에 nonisolated(unsafe)를 붙였으면 작성자가 동시 접근을 직접 맡는다는 표시라 넘어간다.
+        # 타입이나 초기값의 잠금 이름(`[String: NSLock]`)은 보호가 아니다.
+        if re.search(r"nonisolated\(unsafe\)", lines[i]):
             continue
         name = m.group(1)
         # 같은 파일에서 실제로 고치는 static var만 본다 (선언만 var인 설정값은 뺌)
         wrx = re.compile(r"(?<![\w.])(?:Self\.|\w+\.)?" + name + r"\s*\??\s*(\[[^\]]*\]\s*(=|\+=|-=)(?!=)|\.(append|insert|remove\w*|updateValue|formUnion)\s*\(|(=|\+=|-=)(?!=))")
-        writes = [k for k, l2 in enumerate(code) if k != i and wrx.search(l2) and not b.protected(k)]
+        # 쓰는 위치(열)의 보호 구간을 본다. 한 줄에 쓴 `lock.withLock { x = 1 }`은 보호로 치고,
+        # `cache[key] = NSLock()`처럼 우변에 잠금 이름만 있는 쓰기는 보호로 치지 않는다.
+        writes = []
+        for k, l2 in enumerate(code):
+            mw = wrx.search(l2) if k != i else None
+            if mw and not b.protected(k, mw.start()):
+                writes.append(k)
         # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
+        # 선언 줄(과 attribute가 있는 윗줄)도 함께 넘긴다. PR이 선언의 보호(@Atomic, nonisolated(unsafe))만 지워도
+        # diff 범위가 쓰는 줄의 경고를 버리지 않는다.
+        decl = {i + 1, i} if i > 0 else {i + 1}
         for k in writes:
-            yield k + 1, f"잠금 없는 static var {name}(선언 {i + 1}행)을 잠금 없이 고칩니다"
+            yield k + 1, f"잠금 없는 static var {name}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl
 
 
 # SHARED-02: NSMapTable, NSHashTable, NSMutable* 컨테이너를 잠금 밖에서 고치거나 순회함
@@ -622,7 +632,7 @@ RULES = [
      "files": SWAP_FILES, "skip_files": SKIP_A_UI_MODULE, "check": _check_swap_new_object},
     {"id": "SHARED-01", "type": "shared", "level": "warning",
      "title": "잠금 없는 static var",
-     "skip_files": SKIP_A_UI, "check": _check_static_var, "unless": r"NSLock|\.sync\s*\{|withLock|nonisolated\(unsafe\)", "context": 0},
+     "skip_files": SKIP_A_UI, "check": _check_static_var},
     {"id": "SHARED-02", "type": "shared", "level": "warning",
      "title": "NSMapTable이나 NSMutable 컨테이너를 잠금 밖에서 고치거나 순회함",
      "check": _check_ns_container},

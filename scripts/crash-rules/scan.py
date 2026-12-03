@@ -27,6 +27,7 @@ diff 모드의 범위: 걸린 줄이 바뀐 줄이거나, 걸린 줄을 감싼 �
   {"id": "FIELD-01", "type": "field", "level": "error" | "warning",
    "title": "한 줄 설명", "files": r"정규식(경로)", "skip_files": r"정규식(경로)",
    "regex": r"정규식(줄 단위)" 또는 "check": 함수(path, text, lines, code) -> [(줄 번호, 메시지)],
+            # (줄 번호, 메시지, 기대는 다른 줄 번호들)도 된다. diff 모드는 그 줄이 바뀌어도 위반을 본다
    # 둘 다 있으면 scan.py는 check를 쓰고, regex는 SwiftLint 설정을 만들 때만 쓴다
    "multiline": True  # regex를 줄 단위가 아니라 파일 전체에 건다. 걸린 위치의 첫 줄을 보고한다
    "unless": r"정규식(같은 줄이나 앞뒤 문맥에 있으면 통과)", "context": 3,
@@ -274,35 +275,94 @@ def run_rule(r, path, text, lines, code):
                     hits.append((i + 1, r["title"]))
     if r.get("unless"):
         ux, c = re.compile(r["unless"]), r["context"]
-        hits = [(n, m) for n, m in hits
-                if not any(ux.search(lines[j]) for j in range(max(0, n - 1 - c), min(len(lines), n + c)))]
+        hits = [h for h in hits
+                if not any(ux.search(lines[j]) for j in range(max(0, h[0] - 1 - c), min(len(lines), h[0] + c)))]
     return hits
 
 
 def script_comment_lines(path, lines):
-    """.swift가 아닌 파일에서 줄마다 억제 주석만 남긴다. 따옴표 안의 글자는 주석으로 보지 않는다.
+    """.swift가 아닌 파일에서 줄마다 억제 주석만 남긴다. 문자열 안의 글자는 주석으로 보지 않는다.
     xcconfig는 //부터, 나머지(yml, sh, py, podspec)는 줄 처음이나 공백 뒤의 #부터 주석이다.
     주석이 crash-rule:ignore로 시작할 때만 억제 주석이다. 설명 주석이 문장 중간에 이 이름을 적은 것은 억제가 아니다
-    (예: sync가 넣는 workflow 머리말의 「이유 없는 crash-rule:ignore(IGNORE-00)」)."""
-    slash = path.endswith(".xcconfig")
+    (예: sync가 넣는 workflow 머리말의 「이유 없는 crash-rule:ignore(IGNORE-00)」).
+    여러 줄에 걸친 문자열은 줄을 넘어 이어서 본다. Python의 세 따옴표, sh와 podspec의 따옴표와 heredoc, YAML의 따옴표다.
+    YAML 블록 문자열(`key: |`) 안의 억제 주석은 바로 아래 줄이 같은 블록일 때만 인정한다.
+    workflow의 `run: |` 안 셸 주석은 같은 블록의 명령을 끄지만, 블록 밖의 다음 키는 끄지 못한다."""
+    if path.endswith(".xcconfig"):
+        kind = "xcconfig"
+    elif path.endswith(".py"):
+        kind = "py"
+    elif path.endswith((".yml", ".yaml")):
+        kind = "yaml"
+    else:
+        kind = "sh"
+    ruby = path.endswith((".podspec", ".rb"))
     out = []
-    for l in lines:
-        q, i, cut = None, 0, ""
+    block_of = [None] * len(lines)  # YAML 블록 문자열 안의 줄이면 그 블록을 연 줄 번호
+    q = None        # 줄을 넘어 이어질 수 있는 여는 따옴표 (세 따옴표 포함)
+    heredoc = None  # (끝 표시, 앞 공백 허용 여부)
+    block = None    # (블록을 연 줄의 들여쓰기, 그 줄 번호)
+    for n, l in enumerate(lines):
+        if heredoc:
+            end, loose = heredoc
+            if (l.strip() if loose else l.rstrip("\r")) == end:
+                heredoc = None
+            out.append("")
+            continue
+        if block is not None:
+            if not l.strip() or len(l) - len(l.lstrip()) > block[0]:
+                block_of[n] = block[1]
+            else:
+                block = None
+        in_block = block_of[n] is not None
+        i, cut, pending = 0, "", None
         while i < len(l):
             c = l[i]
             if q:
-                if c == "\\" and q == '"':
-                    i += 2
-                    continue
-                if c == q:
+                if len(q) == 3:
+                    if l.startswith(q, i):
+                        q = None
+                        i += 3
+                        continue
+                    if c == "\\":
+                        i += 1
+                elif c == "\\" and q == '"':
+                    i += 1
+                elif kind == "yaml" and q == "'" and l.startswith("''", i):
+                    i += 1
+                elif c == q:
                     q = None
-            elif c in "'\"":
+                i += 1
+                continue
+            if kind == "py" and (l.startswith('"' * 3, i) or l.startswith("'" * 3, i)):
+                q = l[i:i + 3]
+                i += 3
+                continue
+            if c in "'\"" and not (kind == "yaml" and not in_block and not re.fullmatch(r"(.*[\s:\-\[{,])?", l[:i])):
+                # YAML에서 따옴표는 값의 첫 글자일 때만 문자열을 연다. `it's` 같은 글자는 그냥 글자다.
                 q = c
-            elif (slash and l.startswith("//", i)) or (not slash and c == "#" and (i == 0 or l[i - 1] in " \t")):
+            elif (kind == "xcconfig" and l.startswith("//", i)) or (kind != "xcconfig" and c == "#" and (i == 0 or l[i - 1] in " \t")):
                 cut = l[i:]
                 break
+            elif kind == "sh" and pending is None and l.startswith("<<", i) and (i == 0 or l[i - 1] != "<"):
+                # podspec(Ruby)은 `<<~EOS`처럼 붙여 쓴 대문자 이름만 heredoc이다. `list << item`은 배열에 더하기다.
+                m = re.match(r"<<([-~]?)(['\"]?)([A-Z_][A-Z0-9_]*)\2" if ruby else r"<<([-~]?)\s*(['\"]?)([A-Za-z_]\w*)\2", l[i:])
+                if m:
+                    pending = (m.group(3), bool(m.group(1)))
+                    i += len(m.group(0))
+                    continue
             i += 1
+        if kind == "xcconfig" or in_block or (kind == "py" and q and len(q) == 1):
+            q = None  # 한 줄 문자열이나 블록 안의 따옴표는 줄 끝에서 끝난다
+        heredoc = pending
         out.append(cut if re.match(r"(#|//)\s*crash-rule:ignore\b", cut) else "")
+        if kind == "yaml" and block is None and not q:
+            code = (l[:len(l) - len(cut)] if cut else l).rstrip()
+            if re.search(r"(:|^\s*-)\s*(!\S*\s+)?[|>][1-9+-]{0,2}$", code):
+                block = (len(l) - len(l.lstrip()), n)
+    for n, start in enumerate(block_of):
+        if start is not None and out[n] and (n + 1 >= len(lines) or block_of[n + 1] != start):
+            out[n] = ""  # 블록 밖의 다음 줄은 다른 문서(YAML 키)라 끄지 못한다
     return out
 
 
@@ -408,6 +468,9 @@ def scope_filter(root, touched):
         if t is None:
             return False
         if not h["file"].endswith(".swift") or h["line"] in t:
+            return True
+        # 위반이 기대는 다른 줄(예: 쓰기 경고의 변수 선언)이 바뀌었어도 본다
+        if any(x in t for x in h.get("also", ())):
             return True
         fn = enclosing_function(None, h["line"], funcs(h["file"]))
         return bool(fn) and any(fn[1] <= x <= fn[2] for x in t)
@@ -517,11 +580,15 @@ def scan(root, rules, only_files=None):
         code = _cached_strip(os.path.join(root, path), text, lines) if path.endswith(".swift") else lines
         notes = directive_lines(path, text, lines)
         for r in rules:
-            for n, msg in run_rule(r, path, text, lines, code):
+            # check는 (줄, 메시지)나 (줄, 메시지, 기대는 다른 줄들)을 낸다
+            for n, msg, *rest in run_rule(r, path, text, lines, code):
+                also = rest[0] if rest else ()
                 if suppressed(notes, n, r["id"]):
                     continue
                 h = {"rule": r["id"], "type": r["type"], "level": r["level"], "file": path, "line": n,
                      "text": lines[n - 1] if 0 < n <= len(lines) else "", "message": msg}
+                if also:
+                    h["also"] = sorted(also)
                 h["fp"] = fingerprint(h)
                 hits.append(h)
     return hits
