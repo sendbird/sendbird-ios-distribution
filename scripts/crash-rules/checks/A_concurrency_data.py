@@ -414,7 +414,11 @@ def _check_static_var(path, text, lines, code):
         # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
         # 선언 줄(과 attribute가 있는 윗줄)도 함께 넘긴다. PR이 선언의 보호(@Atomic, nonisolated(unsafe))만 지워도
         # diff 범위가 쓰는 줄의 경고를 버리지 않는다.
-        decl = {i + 1, i} if i > 0 else {i + 1}
+        # 윗줄은 attribute(`@…`)일 때만 넘긴다. 윗줄의 일반 주석만 고친 PR이 기존 경고를 새 경고처럼 내지 않게 한다.
+        # 윗줄의 `@InternalAtomic`을 지우면 diff가 지운 자리 다음 줄(선언 줄)을 바뀐 줄로 넣어 선언 줄로 잡힌다.
+        decl = {i + 1}
+        if i > 0 and lines[i - 1].lstrip().startswith("@"):
+            decl.add(i)
         for k in writes:
             yield k + 1, f"잠금 없는 static var {name}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl
 

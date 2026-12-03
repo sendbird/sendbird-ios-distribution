@@ -42,9 +42,9 @@ CHILD_CONFIG = re.compile(r"^child_config:\s*(['\"]?)" + re.escape(LINT_FILE) + 
 CONFIG_ARG = re.compile(r"--config[ =]+(['\"]?)" + re.escape(LINT_FILE) + r"\1(\s|$)")
 # 빌드 스크립트가 만든 .swiftlint.yml 끝에 child_config 줄을 붙이는 경우. --config를 주면 SwiftLint가 하위 폴더의
 # .swiftlint.yml을 읽지 않아, 하위 설정이 있는 repo(uikit)는 이 방식으로 연결한다.
-# 출력되는 줄이 child_config로 시작해야 연결이다. 여는 따옴표나 \n 바로 뒤에 와야 하고, `# child_config:`처럼
-# 주석으로 출력하거나 들여써서 출력하면 SwiftLint가 맨 위 키로 읽지 않는다.
-APPEND_CHILD = re.compile(r"(['\"]|\\n)child_config:\s*['\"]?" + re.escape(LINT_FILE) + r"\b.*>>\s*['\"]?(\S*/)?\.swiftlint\.yml['\"]?(\s|$)")
+# 출력되는 줄이 child_config로 시작해야 연결이다. 여는 따옴표나 \n 바로 뒤, 또는 따옴표 없이 echo나 printf 바로 뒤에
+# 와야 한다. `# child_config:`처럼 주석으로 출력하거나 들여써서 출력하면 SwiftLint가 맨 위 키로 읽지 않는다.
+APPEND_CHILD = re.compile(r"(['\"]|\\n|\b(?:echo|printf)\s+)child_config:\s*['\"]?" + re.escape(LINT_FILE) + r"\b.*>>\s*['\"]?(\S*/)?\.swiftlint\.yml['\"]?(\s|$)")
 
 
 def lint_linked(rel, text):

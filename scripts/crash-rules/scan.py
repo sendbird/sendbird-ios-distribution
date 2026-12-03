@@ -319,6 +319,7 @@ def script_comment_lines(path, lines):
     q = None        # 줄을 넘어 이어질 수 있는 여는 따옴표 (세 따옴표 포함)
     heredoc = None  # (끝 표시, 앞 공백 허용 여부)
     block = None    # (블록을 연 줄의 들여쓰기, 그 줄 번호)
+    arith = 0       # 셸 산술식 `((` 안의 괄호 깊이. 여러 줄에 걸친 식도 있어 줄을 넘어 이어간다
     for n, l in enumerate(lines):
         if heredoc:
             end, loose = heredoc
@@ -332,7 +333,7 @@ def script_comment_lines(path, lines):
             else:
                 block = None
         in_block = block_of[n] is not None
-        i, cut, pending, arith = 0, "", None, 0
+        i, cut, pending = 0, "", None
         while i < len(l):
             c = l[i]
             if q:
@@ -364,25 +365,27 @@ def script_comment_lines(path, lines):
             elif (kind == "xcconfig" and l.startswith("//", i)) or (kind != "xcconfig" and c == "#" and (i == 0 or l[i - 1] in " \t")):
                 cut = l[i:]
                 break
-            elif kind == "sh" and not ruby and l.startswith("((", i):
-                arith += 1  # 셸 산술식 `$((1 << bits))`, `(( a <<= 1 ))` 안의 <<는 비트 이동이다
+            elif kind == "sh" and not ruby and not arith and l.startswith("((", i):
+                arith = 2  # 셸 산술식 `$((1 << bits))`, `(( a <<= 1 ))` 안의 <<는 비트 이동이다
                 i += 2
                 continue
-            elif arith and l.startswith("))", i):
-                arith -= 1
-                i += 2
+            elif arith and c in "()":
+                arith += 1 if c == "(" else -1  # `$(( (1 + (2)) << bits ))`처럼 안쪽 괄호도 센다
+                i += 1
                 continue
             elif kind == "sh" and not arith and pending is None and l.startswith("<<", i) and (i == 0 or l[i - 1] != "<"):
-                # podspec(Ruby): `<<~`와 `<<-` 뒤에 붙여 쓴 이름은 소문자든 따옴표든 heredoc이다(`<<~description`).
-                # 기호 없는 `<<`는 붙여 쓴 대문자 이름이나 따옴표 이름만 heredoc으로 본다. `list << item`은 배열에 더하기다.
-                if ruby:
-                    m = (re.match(r"<<([-~])(['\"]?)([A-Za-z_]\w*)\2", l[i:])
-                         or re.match(r"<<()(['\"])([A-Za-z_]\w*)\2", l[i:])
-                         or re.match(r"<<()()([A-Z_][A-Z0-9_]*)\b", l[i:]))
-                else:
-                    m = re.match(r"<<([-~]?)\s*(['\"]?)([A-Za-z_]\w*)\2", l[i:])
+                # podspec(Ruby): `<<~`와 `<<-` 뒤에 붙여 쓴 이름은 언제나 heredoc이다(`<<~description`, `<<~"release-notes"`).
+                # 기호 없는 `<<name`은 값이 올 자리(줄 처음, `=`, `(`, `,` 등 뒤)에서만 heredoc이다. `list << item`은 배열에 더하기다.
+                # 따옴표로 감싼 이름에는 `-` 같은 글자도 올 수 있다.
+                m = re.match(r"<<([-~]?)(?:(['\"])(.+?)\2|()([A-Za-z_]\w*))", l[i:])
+                if ruby and m and not m.group(1):
+                    before = l[:i].rstrip()
+                    if not (before == "" or before[-1] in "=(,[{:?|&!" or re.search(r"\b(return|when|then|puts|print)$", before)):
+                        m = None
+                if not ruby and m is None:
+                    m = re.match(r"<<(-?)\s+(?:(['\"])(.+?)\2|()([A-Za-z_]\w*))", l[i:])  # 셸은 `<< EOF`처럼 띄어 써도 된다
                 if m:
-                    pending = (m.group(3), bool(m.group(1)))
+                    pending = (m.group(3) or m.group(5), bool(m.group(1)))
                     i += len(m.group(0))
                     continue
             i += 1
