@@ -153,6 +153,8 @@ class Blocks:
         # (`completion: () -> Void = {}`)의 중괄호에서 멈추지 않는다. 짝이 맞지 않는 `{`나 `}`에 닿으면 앞 블록이다
         # (ai-agent-ios #1077 Damon 리뷰). 괄호 밖에서 `}`를 만나면 앞 멤버의 본문이 끝난 자리다. `deinit`, `subscript`, 계산
         # 프로퍼티처럼 func, init 머리가 없는 멤버에서 앞 함수의 매개변수까지 올라가지 않는다 (chat-ios #1891 Damon 리뷰).
+        # subscript는 그 머리까지 올라가 매개변수를 읽는다. `subscript(\n queue: DispatchQueue\n)`처럼 줄을 나눠도 매개변수 queue가
+        # 프로퍼티 queue를 가린다 (sendbird-ios-distribution #151 Damon 리뷰).
         depth, p, sp = 0, fo, self.offsets[fl]
         while p > 0:
             p -= 1
@@ -165,7 +167,8 @@ class Blocks:
                 if not depth:
                     break
                 depth -= 1
-            elif not depth and re.match(r"(?:func|init)\b", self.joined[p:p + 5]) and not re.match(r"[\w.]", self.joined[p - 1]):
+            elif not depth and re.match(r"(?:func|init|subscript)\b", self.joined[p:p + 10]) and \
+                    not re.match(r"[\w.]", self.joined[p - 1]):
                 sp = p
                 break
         sig = self.joined[sp:fo]
@@ -474,6 +477,7 @@ class Types:
                 decls.append((k, body_end(code, blocks, k), m.group(1), m.group(2), m.group(3)))
         # extension이 아닌 타입은 감싼 타입의 경로 뒤에 이름을 붙인다 (선언 순서라 바깥 타입이 먼저 나온다)
         self.spans = []
+        self.kinds = {}
         inherit = []
         for k, e, kind, name, inh in decls:
             if kind == "extension":
@@ -481,6 +485,7 @@ class Types:
             outer = max(((s0, q) for s0, e0, q in self.spans if s0 < k < e0), default=None)
             qual = f"{outer[1]}.{name}" if outer else name
             self.spans.append((k, e, qual))
+            self.kinds[qual] = kind
             if kind == "class" and inh:
                 inherit.append((qual, inh))
         self.names = {q for _, _, q in self.spans}
@@ -939,6 +944,10 @@ def _check_shared_collection(path, text, lines, code):
     names = {}
     for key, (i, typ, prot, raw) in sv.items():
         if prot:
+            continue
+        # struct의 저장 컬렉션은 값의 일부다. mutating 함수가 값 사본을 고치고, 보호는 그 struct를 든 프로퍼티 몫이다
+        # (`_check_update_unprotected`와 같은 기준, ai-agent-ios #1078 Codex 리뷰: DelightCore `StatQueueStorage.protected`).
+        if types.kinds.get(key[0]) == "struct":
             continue
         if COLL_TYPE.match(typ) or COLL_INIT.match(typ):
             names[key] = i

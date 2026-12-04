@@ -189,10 +189,11 @@ def _do_receives(code, a, c, val):
 
 
 def _receiving_clause(code, a, c, val):
-    """a줄 c열의 do 블록의 catch 가운데 던진 값 val을 받는 첫 catch의 순번(0부터). 받는 catch가 없거나 catch가 없으면 None.
-    `catch E.b`, `catch E.a, E.b`처럼 enum case만 적은 catch는 val이 그 case(`E.a`, `E.a(1)`)일 때만 받는다. val이나 catch의
-    모양을 모르면 받는다고 본다 (desk-ios #107 Damon 리뷰)."""
-    v = re.fullmatch(r"([\w.]+\.[a-z_]\w*)(?:\(.*\))?", val or "", re.S)
+    """a줄 c열의 do 블록의 catch 가운데 던진 값 val을 받을 수 있는 catch의 순번(0부터) 집합. 받는 catch가 없거나 catch가 없으면
+    None. `catch E.b`, `catch E.a, E.b`처럼 enum case만 적은 catch는 val이 그 case(`E.a`, `E.a(1)`)일 때만 받는다. val이나
+    catch의 모양을 모르면 받는다고 본다 (desk-ios #107 Damon 리뷰). `catch E.a(1)`처럼 연관값을 비교하거나 where 조건이 붙은
+    catch는 받지 못할 수도 있어 그 뒤의 catch도 집합에 넣고, 반드시 받는 catch에서 멈춘다 (ai-agent-ios #1077 Codex 리뷰)."""
+    v = re.fullmatch(r"([\w.]+\.\w+)(?:\(.*\))?", val or "", re.S)
     joined = "\n".join(code)
     # `enum Errors { static let forwarded = Failure.a }`처럼 이 파일 타입의 static 멤버를 던지면 그 멤버가 담은 값으로 비교한다.
     # 담은 값이 `Failure.a`, `Other.b`처럼 case를 가리키거나 `static let own: Failure = .a`처럼 선언 타입과 case로 적혀 있으면 그
@@ -202,35 +203,63 @@ def _receiving_clause(code, a, c, val):
     if v:
         found, value = _static_value(joined, *v.group(1).rsplit(".", 1))
         if found:
-            v = re.fullmatch(r"([\w.]+\.[a-z_]\w*)", value or "")
+            v = re.fullmatch(r"([\w.]+\.\w+)", value or "")
+    # `Failure.Stopped(2)`처럼 대문자 이름은 그 타입에 `case Stopped`로 선언했을 때만 case다. 선언이 없으면 안쪽 타입일 수 있어
+    # 값을 모르는 것으로 본다 (ai-agent-ios #1077 Damon 리뷰 후속).
+    if v and not _case_ref(joined, v.group(1), strict=not re.search(r"\.[a-z_]\w*$", v.group(1))):
+        v = None
+    maybe = set()
     for idx, cl in enumerate(_catch_clauses(code, a, c)):
-        pats, depth, cur = [], 0, ""
-        for ch in cl:
-            depth += ch in "(["
-            depth -= ch in ")]"
-            if ch == "," and depth == 0:
-                pats.append(cur)
-                cur = ""
-            else:
-                cur += ch
+        raw = _top_split(cl)
         # 패턴마다 붙는 where 조건은 받는 범위를 좁히기만 한다. `catch Failure.b where enabled`는 조건과 관계없이 Failure.b가 아닌
-        # 값을 받지 않으므로 조건을 떼고 case를 비교한다 (desk-ios #107 Damon 리뷰).
-        pats = [re.sub(r"\(.*\)$", "", re.sub(r"\s+where\b.*$", "", p.strip(), flags=re.S), flags=re.S) for p in pats + [cur]]
+        # 값을 받지 않으므로 조건을 떼고 case를 비교한다 (desk-ios #107 Damon 리뷰). 다만 조건이나 `(1)`처럼 값을 비교하는 연관값
+        # 패턴이 있으면 case가 같아도 받지 못할 수 있다. `(let n)`, `(_)`처럼 묶기만 하는 패턴은 반드시 받는다
+        # (ai-agent-ios #1077 Codex 리뷰).
+        pats, cond = [], []
+        for p in raw:
+            p = p.strip()
+            w = re.search(r"(?:^|\s)where\b", p)
+            q = p[:w.start()].strip() if w else p
+            args = re.search(r"\((.*)\)$", q, re.S)
+            binds = not args or all(re.fullmatch(r"\s*(?:\w+\s*:\s*)?(?:(?:let|var)\s+\w+|_)?\s*", x) for x in _top_split(args.group(1)))
+            pats.append(re.sub(r"\(.*\)$", "", q, flags=re.S))
+            cond.append(bool(w) or not binds)
+
         if v and cl.strip() and all(re.fullmatch(r"[\w.]+\.[a-z_]\w*", p) for p in pats):
-            if any(p == v.group(1) or p.endswith("." + v.group(1)) or v.group(1).endswith("." + p) for p in pats):
-                return idx
+            hit = [n for n, p in enumerate(pats) if p == v.group(1) or p.endswith("." + v.group(1)) or v.group(1).endswith("." + p)]
+            if hit and not all(cond[n] for n in hit):
+                return maybe | {idx}
+            if hit:
+                maybe.add(idx)
             continue
         # `catch is Other`, `catch let error as Other`는 Other 타입의 오류만 받는다. 던진 값이 이 파일의 `enum Failure` case이고
-        # Other가 이 파일에 선언한 다른 구체 타입이면 받지 않는다. 프로토콜이나 모르는 타입, where가 붙은 catch는 지금처럼 받는다고
-        # 본다 (desk-ios #107 Damon 리뷰).
-        typ = re.fullmatch(r"\s*(?:is|(?:let|var)\s+\w+\s+as)\s+([\w.]+)\s*", cl)
+        # Other가 이 파일에 선언한 다른 구체 타입이면 받지 않는다. 프로토콜이나 모르는 타입은 지금처럼 받는다고 본다
+        # (desk-ios #107 Damon 리뷰). where는 받는 범위를 좁히기만 하므로 떼고 타입을 비교한다. `catch is Other where enabled`도
+        # Failure case를 받지 않는다 (desk-ios #107 Damon 리뷰).
+        typ = re.fullmatch(r"\s*(?:is|(?:let|var)\s+\w+\s+as)\s+([\w.]+)\s*", pats[0]) if len(pats) == 1 else None
         if v and typ and len(pats) == 1:
             owner, other = v.group(1).rsplit(".", 1)[0].split(".")[-1], typ.group(1).split(".")[-1]
             if owner != other and re.search(r"\benum\s+" + re.escape(owner) + r"\b", joined) and \
                     re.search(r"\b(?:enum|struct|class|actor)\s+" + re.escape(other) + r"\b", joined):
                 continue
-        return idx
-    return None
+        if not any(cond):
+            return maybe | {idx}
+        maybe.add(idx)
+    return maybe or None
+
+
+def _top_split(text):
+    """text를 괄호와 대괄호 밖의 쉼표로 나눈다."""
+    out, depth, cur = [], 0, ""
+    for ch in text:
+        depth += ch in "(["
+        depth -= ch in ")]"
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return out + [cur]
 
 
 def _type_paths(joined):
@@ -265,6 +294,20 @@ def _type_paths(joined):
     return out
 
 
+def _case_ref(joined, name, strict):
+    """name(`Failure.a`, `Failure.Stopped`)이 enum case를 가리키면 True. strict가 아니면 소문자 이름은 그대로 case로 본다.
+    strict이면 타입 본문에 `case 이름`으로 선언했어야 한다. `Failure.Nested()`처럼 안쪽 타입을 만드는 식은 case가 아니다."""
+    m = re.fullmatch(r"([\w.]+)\.(\w+)", name or "")
+    if not m:
+        return False
+    if not strict and re.fullmatch(r"[a-z_]\w*", m.group(2)):
+        return True
+    types = _type_paths(joined)
+    exact = any(path == m.group(1) for path, _ in types)
+    return any(re.search(r"\bcase\s+(?:[^\n;]*,\s*)?" + re.escape(m.group(2)) + r"\b", body)
+               for path, body in types if path == m.group(1) or (not exact and path.endswith("." + m.group(1))))
+
+
 def _static_value(joined, owner, member, seen=()):
     """joined의 타입 owner(`Failure`, `A.Failure`처럼 적힌 경로)의 본문이나 extension에 `static let|var|func member`가 있는지와
     그 멤버가 담은 값. 값은 `Failure.a`처럼 case를 가리키는 이름이고, 알 수 없으면 None이다. 경로는 끝이 같아야 같은 타입이다
@@ -281,10 +324,18 @@ def _static_value(joined, owner, member, seen=()):
             expr = (x.group(3) or "")[1:].strip()
             dot = re.fullmatch(r"\.([a-z_]\w*)", expr)
             case = re.fullmatch(r"([\w.]+\.[a-z_]\w*)", expr)
+            # `Failure.Stopped(1)`, `.Stopped(1)`처럼 연관값을 넣어 만든 case도 그 case다. 이름이 그 타입의 case로 선언됐을 때만
+            # 그렇게 본다 (ai-agent-ios #1077 Damon 리뷰 후속).
+            made = re.fullmatch(r"([\w.]+\.\w+)\s*\(.*\)", expr, re.S)
+            made_dot = re.fullmatch(r"\.(\w+)\s*\(.*\)", expr, re.S)
             if x.group(1) != "func" and dot and x.group(2):
                 values.add(x.group(2) + "." + dot.group(1))
             elif x.group(1) != "func" and case:
                 values.add(case.group(1))
+            elif x.group(1) != "func" and made and _case_ref(joined, made.group(1), strict=True):
+                values.add(made.group(1))
+            elif x.group(1) != "func" and made_dot and x.group(2) and _case_ref(joined, x.group(2) + "." + made_dot.group(1), True):
+                values.add(x.group(2) + "." + made_dot.group(1))
             else:
                 values.add(None)
     if not found:
@@ -570,7 +621,7 @@ def _replace_then_old_range(path, text, lines, code):
                         # (`do { throw E.a } catch E.a {}`) 오류는 그 catch에서 끝나 바깥 catch에 닿지 않는다
                         # (ai-agent-ios #1077, #1078 Damon 리뷰). 던진 값을 받는 catch만 치환한 뒤에 닿는다
                         # (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
-                        hits.setdefault((catcher[1], catcher[2]), set()).add(catcher[3])
+                        hits.setdefault((catcher[1], catcher[2]), set()).update(catcher[3])
                     if depth <= floor:
                         n = catcher[0] if catcher is not None else None
                         if n is not None:

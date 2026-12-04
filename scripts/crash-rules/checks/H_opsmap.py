@@ -77,7 +77,25 @@ def _local_live(text, name, at):
     """text 안의 지역 선언 `let name`, `var name` 가운데 at 자리에서 아직 유효한 것이 있는지. 선언을 감싼 블록이 at 전에 끝났으면
     그 이름은 블록 밖에서 다시 바깥의 이름이다. 안쪽 if나 do에서 끝난 `guard let db = handle` 뒤의 `sqlite3_close(db)`는 저장
     프로퍼티 db를 닫는다 (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰)."""
+    # if, while 조건의 binding(`if let db = handle`, `while let db = handle`, `if case let db? = handle`)은 본문 블록 안에서만
+    # 유효하다. 본문이 끝난 뒤의 `sqlite3_close(db)`는 저장 프로퍼티 db를 닫는다 (chat-ios #1891, uikit-ios #1535,
+    # ai-agent-ios #1077, #1078, desk-ios #107 Damon 리뷰).
+    conds = []
+    for k in re.finditer(r"\b(?:if|while)\b", text):
+        p, depth = k.end(), 0
+        while p < len(text) and not (text[p] == "{" and depth == 0):
+            depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(text[p], 0)
+            p += 1
+        if p < len(text):
+            conds.append((k.end(), p, _block_end(text, p)))
     for d in re.finditer(r"\b(?:let|var)\s+" + re.escape(name) + r"\b", text):
+        # 조건 안 클로저의 if처럼 겹치면 가장 안쪽 조건의 binding이다
+        body = max(((b, p, e) for b, p, e in conds if b <= d.start() < p), default=None)
+        body = body[1:] if body else None
+        if body:
+            if body[0] < at <= body[1]:
+                return True
+            continue
         o, depth = None, 0
         for q in range(d.start() - 1, -1, -1):
             depth += {"}": 1, "{": -1}.get(text[q], 0)
