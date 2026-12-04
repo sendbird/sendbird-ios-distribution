@@ -333,6 +333,11 @@ def _is_value_of(code, thrown, name):
         groups = {}
         for e in fents:
             groups.setdefault(e[0], []).append(e)
+        # 이 파일에 선언한 타입이라도 다른 파일의 extension이 멤버를 더할 수 있다. 경로가 같은 repo의 블록을 함께 본다. 다른 파일의
+        # `extension Failure { static let own = Failure() }`도 그 타입의 값이다 (sendbird-ios-distribution #151 Damon 리뷰).
+        for e in _type_entries(short) or []:
+            if e[0] in groups:
+                groups[e[0]].append(e)
         return any(member in set().union(*(e[2] for e in es)) or member in _own_statics("\n".join(e[5] for e in es), short)
                    for es in groups.values())
     if not here or "." in name:

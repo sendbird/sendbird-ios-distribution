@@ -48,7 +48,15 @@ def _cond_bindings(text, name):
             p += 1
         if p >= len(text):
             continue
-        cond = text[k.end():p]
+        # 조건 안 괄호와 클로저(`contains(where: { if ok, let db = temporary … })`)의 안쪽 글자는 지운다. 그 안의 binding은 클로저
+        # 안의 if가 따로 수집하고, 바깥 조건의 binding이 아니다 (auth-ios #234, ai-agent-ios #1077 Damon 리뷰). 괄호 자체는 남겨서
+        # `let db = openTemporary()`를 호출로 읽는다.
+        cond, d = [], 0
+        for ch in text[k.end():p]:
+            d -= ch in ")]}"
+            cond.append(ch if d == 0 else " ")
+            d += ch in "([{"
+        cond = "".join(cond)
         if k.group(1) == "guard":
             cond = re.sub(r"\belse\s*$", "", cond)
             o, d = None, 0

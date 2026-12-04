@@ -184,16 +184,26 @@ def _do_catches_all(code, a, c):
 
 
 def _do_receives(code, a, c, val):
-    """a줄 c열의 do 블록의 catch 가운데 하나가 던진 값 val을 받는지. catch가 없으면 받지 않는다. `catch E.b`,
-    `catch E.a, E.b`처럼 enum case만 적은 catch는 val이 그 case(`E.a`, `E.a(1)`)일 때만 받는다. val이나 catch의 모양을
-    모르면 받는다고 본다 (desk-ios #107 Damon 리뷰)."""
+    """a줄 c열의 do 블록의 catch 가운데 하나가 던진 값 val을 받는지."""
+    return _receiving_clause(code, a, c, val) is not None
+
+
+def _receiving_clause(code, a, c, val):
+    """a줄 c열의 do 블록의 catch 가운데 던진 값 val을 받는 첫 catch의 순번(0부터). 받는 catch가 없거나 catch가 없으면 None.
+    `catch E.b`, `catch E.a, E.b`처럼 enum case만 적은 catch는 val이 그 case(`E.a`, `E.a(1)`)일 때만 받는다. val이나 catch의
+    모양을 모르면 받는다고 본다 (desk-ios #107 Damon 리뷰)."""
     v = re.fullmatch(r"([\w.]+\.[a-z_]\w*)(?:\(.*\))?", val or "", re.S)
     joined = "\n".join(code)
-    # `enum Errors { static let forwarded = Failure.a }`처럼 이 파일 타입의 static 멤버를 던지면 그 값의 타입을 이름으로 알 수 없다.
-    # case가 아니므로 catch의 모양과 비교하지 않고 받는다고 본다 (auth-ios #234 Damon 리뷰).
-    if v and _static_member(joined, *v.group(1).rsplit(".", 1)):
-        v = None
-    for cl in _catch_clauses(code, a, c):
+    # `enum Errors { static let forwarded = Failure.a }`처럼 이 파일 타입의 static 멤버를 던지면 그 멤버가 담은 값으로 비교한다.
+    # 담은 값이 `Failure.a`, `Other.b`처럼 case를 가리키거나 `static let own: Failure = .a`처럼 선언 타입과 case로 적혀 있으면 그
+    # case다. `Failure()`나 함수처럼 값을 알 수 없으면 catch의 모양과 비교하지 않고 받는다고 본다 (auth-ios #234 Damon 리뷰).
+    # 멤버는 타입의 전체 경로로 찾는다. 같은 파일의 `B.Failure.a` static이 `A.Failure.a` case를 가리지 않는다
+    # (ai-agent-ios #1077, uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
+    if v:
+        found, value = _static_value(joined, *v.group(1).rsplit(".", 1))
+        if found:
+            v = re.fullmatch(r"([\w.]+\.[a-z_]\w*)", value or "")
+    for idx, cl in enumerate(_catch_clauses(code, a, c)):
         pats, depth, cur = [], 0, ""
         for ch in cl:
             depth += ch in "(["
@@ -208,7 +218,7 @@ def _do_receives(code, a, c, val):
         pats = [re.sub(r"\(.*\)$", "", re.sub(r"\s+where\b.*$", "", p.strip(), flags=re.S), flags=re.S) for p in pats + [cur]]
         if v and cl.strip() and all(re.fullmatch(r"[\w.]+\.[a-z_]\w*", p) for p in pats):
             if any(p == v.group(1) or p.endswith("." + v.group(1)) or v.group(1).endswith("." + p) for p in pats):
-                return True
+                return idx
             continue
         # `catch is Other`, `catch let error as Other`는 Other 타입의 오류만 받는다. 던진 값이 이 파일의 `enum Failure` case이고
         # Other가 이 파일에 선언한 다른 구체 타입이면 받지 않는다. 프로토콜이나 모르는 타입, where가 붙은 catch는 지금처럼 받는다고
@@ -219,23 +229,75 @@ def _do_receives(code, a, c, val):
             if owner != other and re.search(r"\benum\s+" + re.escape(owner) + r"\b", joined) and \
                     re.search(r"\b(?:enum|struct|class|actor)\s+" + re.escape(other) + r"\b", joined):
                 continue
-        return True
-    return False
+        return idx
+    return None
 
 
-def _static_member(joined, owner, member):
-    """joined에 선언한 타입 owner(경로면 마지막 이름)의 본문이나 extension에 `static let|var|func member`가 있는지."""
-    owner = owner.split(".")[-1]
-    for x in re.finditer(r"\b(?:enum|struct|class|actor|extension)\s+" + re.escape(owner) + r"\b[^{;]*\{", joined):
-        depth, p, body = 1, x.end(), []
-        while p < len(joined) and depth:
-            depth += joined[p] == "{"
-            depth -= joined[p] == "}"
-            body.append(joined[p] if depth == 1 else " ")
-            p += 1
-        if re.search(r"\bstatic\s+(?:let|var|func)\s+" + re.escape(member) + r"\b", "".join(body)):
-            return True
-    return False
+def _type_paths(joined):
+    """joined에 선언한 타입과 extension마다 (전체 경로, 본문 바로 안쪽 글자만 남긴 본문). 안쪽 타입은 바깥 타입 이름을 붙인
+    경로(`A.Failure`)이고, extension은 적은 이름 그대로(`extension A.Failure`)다."""
+    out, stack, depth = [], [], 0
+    decl = re.compile(r"\b(enum|struct|class|actor|extension)\s+([\w.]+)[^{;]*\{")
+    p = 0
+    while p < len(joined):
+        m = decl.match(joined, p) if joined[p].isalpha() and (p == 0 or not (joined[p - 1].isalnum() or joined[p - 1] in "_.")) \
+            else None
+        if m:
+            depth += 1
+            path = m.group(2) if m.group(1) == "extension" or not stack else stack[-1][0] + "." + m.group(2)
+            stack.append((path, depth))
+            body, d, q = [], 1, m.end()
+            while q < len(joined) and d:
+                d += joined[q] == "{"
+                d -= joined[q] == "}"
+                body.append(joined[q] if d == 1 else " ")
+                q += 1
+            out.append((path, "".join(body)))
+            p = m.end()
+            continue
+        if joined[p] == "{":
+            depth += 1
+        elif joined[p] == "}":
+            if stack and stack[-1][1] == depth:
+                stack.pop()
+            depth -= 1
+        p += 1
+    return out
+
+
+def _static_value(joined, owner, member, seen=()):
+    """joined의 타입 owner(`Failure`, `A.Failure`처럼 적힌 경로)의 본문이나 extension에 `static let|var|func member`가 있는지와
+    그 멤버가 담은 값. 값은 `Failure.a`처럼 case를 가리키는 이름이고, 알 수 없으면 None이다. 경로는 끝이 같아야 같은 타입이다
+    (`B.Failure`는 `A.Failure`가 아니다). 경로가 똑같은 타입이 있으면 그 타입만 본다. 맨 위의 `Failure`가 있으면 `Failure.a`는
+    `B.Failure`의 멤버가 아니다."""
+    found, values = False, set()
+    types = _type_paths(joined)
+    exact = any(path == owner for path, _ in types)
+    for path, body in types:
+        if path != owner and (exact or not path.endswith("." + owner)):
+            continue
+        for x in re.finditer(r"\bstatic\s+(let|var|func)\s+" + re.escape(member) + r"\b\s*(?::\s*([\w.]+)\s*)?(=\s*[^\n;]*)?", body):
+            found = True
+            expr = (x.group(3) or "")[1:].strip()
+            dot = re.fullmatch(r"\.([a-z_]\w*)", expr)
+            case = re.fullmatch(r"([\w.]+\.[a-z_]\w*)", expr)
+            if x.group(1) != "func" and dot and x.group(2):
+                values.add(x.group(2) + "." + dot.group(1))
+            elif x.group(1) != "func" and case:
+                values.add(case.group(1))
+            else:
+                values.add(None)
+    if not found:
+        return False, None
+    if len(values) != 1 or None in values:
+        return True, None
+    value = values.pop()
+    o, mem = value.rsplit(".", 1)
+    if value not in seen and len(seen) < 5:
+        f, inner = _static_value(joined, o, mem, seen + (value,))
+        if f:
+            return True, inner
+    return True, value
 
 
 def _try_leaves(code, j, k, i, ci):
@@ -260,6 +322,30 @@ def _try_leaves(code, j, k, i, ci):
                 elif not _PASS_HEAD.match(head):
                     return False
     return True
+
+
+def _block_open(code, j, k):
+    """j줄 k열의 `}`와 짝인 `{`의 (줄, 열). 짝이 없으면 None."""
+    bal = 0
+    for a in range(j, max(-1, j - 300), -1):
+        s = code[a][:k] if a == j else code[a]
+        for c in range(len(s) - 1, -1, -1):
+            if s[c] == "}":
+                bal += 1
+            elif s[c] == "{":
+                if not bal:
+                    return a, c
+                bal -= 1
+    return None
+
+
+def _catch_head(code, j, k):
+    """j줄 k열의 `{`가 catch 본문을 여는지. `} catch` 다음 줄에 패턴과 `{`를 쓴 경우도 catch다."""
+    h, p = code[j][:k], j
+    while not re.search(r"[{}]|\b(?:catch|else)\b", h) and p > 0 and j - p < 4:
+        p -= 1
+        h = code[p] + "\n" + h
+    return bool(re.search(r"\bcatch\b[^{}]*$", h))
 
 
 def _block_close(code, a, col):
@@ -397,6 +483,8 @@ def _replace_then_old_range(path, text, lines, code):
         # fresh: 다시 찾은 범위가 유효한 가장 얕은 깊이. alt: 치환한 분기가 끝나고 이어지는 else, catch 분기의 깊이.
         # skip: 치환한 경로가 건너뛰는 자리(다음 case, break나 continue 뒤)의 깊이. 그 깊이의 블록이 끝날 때까지 보지 않는다.
         # tried: 치환한 뒤 던지는 try를 지났는지. 지났으면 do의 catch도 치환한 뒤에 닿는다.
+        # hits: 치환한 뒤의 throw가 가는 do의 `{` 자리마다 그 값을 받는 catch의 순번. 그 catch만 치환한 뒤에 닿는다.
+        # caught, nth, live: 지금 보는 catch 줄기에서 치환한 뒤에 닿는 순번, 지금 catch의 순번, 지금 catch가 거기 드는지.
         # call_end: 치환 호출을 닫는 `)`의 (줄, 열). 그 앞은 치환하기 전에 도는 인자다.
         call_end, par = (len(code), 0), 0
         for a in range(i, min(i + 13, len(code))):
@@ -410,6 +498,7 @@ def _replace_then_old_range(path, text, lines, code):
                 break
         # fell: 치환한 경로의 case가 fallthrough로 끝났는지. 그러면 다음 case로 이어진다.
         depth, floor, fresh, alt, skip, out, tried, fell = 0, 0, None, None, None, False, False, False
+        hits, caught, nth, live = {}, set(), -1, False
         for j in range(i, min(i + 13, len(code))):
             line, start = code[j], (m.end() if j == i else 0)
             # 치환한 case가 끝나면 다음 case는 다른 경로다 (uikit-ios #1535 Damon 리뷰). fallthrough로 끝났으면 바로 다음 case는
@@ -431,8 +520,16 @@ def _replace_then_old_range(path, text, lines, code):
                           + [(x.start(), x.group()) for x in brace.finditer(line, start)])
             for k, t in toks:
                 if t == "{":
-                    if alt is not None and depth == alt and not re.search(r"\b(?:else|catch)\b[^{}]*$", line[:k]):
-                        alt = None
+                    if alt is not None and depth == alt:
+                        # 받는 catch가 정해진 throw만 있으면 그 catch 본문만 치환한 뒤의 경로다. 앞의 `catch is Other`는 뒤의
+                        # `catch {}`가 받는 Failure.a를 받지 않는다 (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
+                        if _catch_head(code, j, k):
+                            nth += 1
+                            live = nth in caught
+                        elif re.search(r"\belse\b[^{}]*$", line[:k]):
+                            live = False
+                        else:
+                            alt, live = None, False
                     depth += 1
                     continue
                 if t == "}":
@@ -451,6 +548,7 @@ def _replace_then_old_range(path, text, lines, code):
                         # `}` 다음 줄에 쓴 else, catch도 같다 (ai-agent-ios #1078 Damon 리뷰). 치환한 뒤 던지는 try를 지났으면
                         # catch는 치환한 뒤의 경로라 낡은 범위다 (sendbird-ios-distribution #151 Damon 리뷰).
                         alt = depth if re.match(r"\s*else\b", rest) or (re.match(r"\s*catch\b", rest) and not tried) else None
+                        caught, nth, live = (hits.get(_block_open(code, j, k), set()) if alt is not None else set()), -1, False
                     continue
                 if t in ("return", "throw", "break", "continue"):
                     # 치환한 경로에서 조건 없이 도는 return, throw는 그 뒤의 사용에 닿지 않는다. break, continue는 그 반복문이나
@@ -461,16 +559,18 @@ def _replace_then_old_range(path, text, lines, code):
                     catcher = None
                     if t == "throw":
                         val = re.match(r"throw\s+([\w.]+(?:\([^()]*\))?)", line[k:])
-                        catcher = next((x for x in _enclosing_dos(code, j, k)
-                                     if _do_receives(code, x[1], x[2], val.group(1) if val else None)), None)
+                        catcher = next((x + (n,) for x in _enclosing_dos(code, j, k)
+                                        for n in [_receiving_clause(code, x[1], x[2], val.group(1) if val else None)]
+                                        if n is not None), None)
                     if catcher is not None and (catcher[1], catcher[2]) < (i, m.start()) and \
                             _try_leaves(code, j, k, i, m.start()):
                         # 치환한 뒤 던지면 조건 안의 throw라도 do의 catch는 치환한 뒤에 닿는다 (ai-agent-ios #1077 Damon 리뷰).
                         # 모든 오류를 받는 안쪽 do나 저장한 클로저 안의 throw는 바깥 catch로 가지 않는다
                         # (ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰). 던진 값을 받는 do가 치환한 뒤에 연 안쪽 do이면
                         # (`do { throw E.a } catch E.a {}`) 오류는 그 catch에서 끝나 바깥 catch에 닿지 않는다
-                        # (ai-agent-ios #1077, #1078 Damon 리뷰).
-                        tried = True
+                        # (ai-agent-ios #1077, #1078 Damon 리뷰). 던진 값을 받는 catch만 치환한 뒤에 닿는다
+                        # (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
+                        hits.setdefault((catcher[1], catcher[2]), set()).add(catcher[3])
                     if depth <= floor:
                         n = catcher[0] if catcher is not None else None
                         if n is not None:
@@ -503,7 +603,7 @@ def _replace_then_old_range(path, text, lines, code):
                     fresh = level if fresh is None else min(fresh, level)
                     continue
                 # 치환한 문자열과 속성을 붙이는 문자열이 다르면 범위가 그대로다 (ai-agent-ios #1077 Codex 리뷰).
-                if fresh is None and (alt is None or depth <= alt) and skip is None and \
+                if fresh is None and (alt is None or depth <= alt or live) and skip is None and \
                         _same_string(_receiver(line, k + 1), aliases_before(j, k)) == recv:
                     yield j + 1, "치환 전 match.range로 속성을 붙임. 치환 뒤 문자열이 짧아지면 NSRangeException"
             if out:
