@@ -162,9 +162,11 @@ def _catch_clauses(code, a, c):
         if line >= len(code):
             return
         # `} catch` 다음 줄에 `{`를 두거나 패턴을 여러 줄로 써도 같은 catch다. 줄 수로 자르지 않고 `{`가 나올 때까지 이어 읽는다.
-        # catch 패턴에는 `}`가 없으므로 `}`를 만나면 멈춘다 (auth-ios #234 Damon 리뷰).
+        # catch 패턴에는 `}`가 없으므로 `{`보다 먼저 `}`를 만나면 멈춘다 (auth-ios #234 Damon 리뷰). 다음 줄에
+        # `is E { … }`나 `is E {}`처럼 본문까지 닫아도 `{`가 먼저 나오면 그 줄이 catch 머리다 (ai-agent-ios #1078 Damon 리뷰).
         hdr, x = code[line][off:], line
-        while "{" not in hdr and re.match(r"\s*catch\b", hdr) and x + 1 < len(code) and "}" not in code[x + 1]:
+        while "{" not in hdr and re.match(r"\s*catch\b", hdr) and x + 1 < len(code) and \
+                not re.match(r"[^{}]*\}", code[x + 1]):
             x += 1
             hdr += "\n" + code[x]
         m = re.match(r"\s*catch\b([^{]*)\{", hdr)
