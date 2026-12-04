@@ -448,9 +448,11 @@ def _block_open(code, j, k):
 
 
 def _catch_head(code, j, k):
-    """j줄 k열의 `{`가 catch 본문을 여는지. `} catch` 다음 줄에 패턴과 `{`를 쓴 경우도 catch다."""
+    """j줄 k열의 `{`가 catch 본문을 여는지. `} catch` 다음 줄에 패턴과 `{`를 쓴 경우도 catch다. 머리를 몇 줄로 나눴든 앞의 `{`, `}`나
+    `catch`, `else`가 나올 때까지 올라간다. `catch` / `let` / `error` / `as` / `Other` / `{`처럼 여섯 줄로 나눈 머리도 catch다
+    (ai-agent-ios #1077 Kai 리뷰)."""
     h, p = code[j][:k], j
-    while not re.search(r"[{}]|\b(?:catch|else)\b", h) and p > 0 and j - p < 4:
+    while not re.search(r"[{}]|\b(?:catch|else)\b", h) and p > 0:
         p -= 1
         h = code[p] + "\n" + h
     return bool(re.search(r"\bcatch\b[^{}]*$", h))
