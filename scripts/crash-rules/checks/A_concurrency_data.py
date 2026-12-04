@@ -710,10 +710,10 @@ def _check_update_unprotected(path, text, lines, code):
 
 
 # FIELD-03: 컬렉션에서 꺼낸 캐시 객체의 필드를 그 자리에서 바꿈 (dict[key]?.field = value)
-FIELD_THROUGH_SUBSCRIPT = re.compile(r"\b(\w+)(\.\w+)*\[[^\]]+\]\?\.\w+\s*(=|\+=|-=)(?!=)\s*(.*)$")
+FIELD_THROUGH_SUBSCRIPT = re.compile(r"\b(\w+)((?:\.\w+)*)\[[^\]]+\]\?\.\w+\s*(=|\+=|-=)(?!=)\s*(.*)$")
 
 
-def _check_field_through_subscript(path, text, lines, code):
+def _check_field_through_subscript(path, text, lines, code, root=None):
     for i, l in enumerate(code):
         m = FIELD_THROUGH_SUBSCRIPT.search(l)
         if not m:
@@ -723,33 +723,119 @@ def _check_field_through_subscript(path, text, lines, code):
         if re.fullmatch(r"(true|false|-?\d+(\.\d+)?)", rhs):
             continue
         base = m.group(1)
-        # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다. 줄 수로 자르지 않고, 선언을 감싼 블록이
-        # 바꾸는 줄까지 이어지는지로 본다. 긴 case 분기의 `var next`도 같은 사본이다 (ai-agent-ios #1078 Codex 리뷰).
-        if _local_var_in_scope(code, base, i):
+        # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다. 다만 이미 끝난 블록 안의 `var items`는
+        # 바꾸는 줄의 items가 아니다 (ai-agent-ios #1078 Codex 리뷰).
+        if any(re.search(r"\bvar\s+" + re.escape(base) + r"\b", code[k]) and _var_alive(code, k, base, i)
+               for k in range(max(0, i - 30), i)):
+            continue
+        # 30줄보다 멀리 떨어진 사본도, 선언이 바꾸는 줄을 감싼 함수 안에 있고 그 범위가 이어지며 컬렉션의 원소가 값 타입이면 같은
+        # 사본이다. 긴 case 분기의 `var next`가 이 모양이다 (ai-agent-ios #1078 Codex 리뷰). 원소가 class이거나 타입을 모르면 사본도
+        # 원본과 같은 객체를 가리키므로 지금처럼 경고한다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078,
+        # desk-ios #107 Damon 리뷰).
+        decl = _local_var_in_scope(code, base, i)
+        if decl is not None and _element_is_value(text, code, decl, base, m.group(2), root):
             continue
         yield i + 1, "컬렉션에서 꺼낸 캐시 객체의 필드를 잠금 없이 바꿉니다"
 
 
 def _local_var_in_scope(code, name, i):
-    """i줄 앞, i줄을 감싼 함수 안에서 `var name`을 선언했고 그 선언을 감싼 블록이 i줄까지 닫히지 않았는지."""
-    def stays_open(a, col):
-        depth = 0
-        for x in range(a, i):
-            for ch in code[x][col if x == a else 0:]:
-                depth += ch == "{"
-                depth -= ch == "}"
-                if depth < 0:
-                    return False
-        return True
+    """i줄을 감싼 함수 안, i줄 앞에서 `var name`을 선언했고 그 이름이 i줄에서도 유효하면 선언한 줄 번호, 아니면 None.
+    함수 머리는 여러 줄이어도 본문의 `{`까지 읽는다. `if var name = …`, `while var`, `for var`의 이름은 그 본문 안에서만 유효하다."""
+    start = None
     for k in range(i - 1, max(-1, i - 400), -1):
-        d = re.search(r"\bvar\s+" + re.escape(name) + r"\b", code[k])
-        if d and stays_open(k, d.end()):
-            return True
-        # i줄을 감싼 함수의 머리에서 멈춘다. 그 앞의 선언은 다른 함수나 타입의 것이다.
-        if re.search(r"\b(?:func|init|deinit)\b", code[k]) and "{" in code[k] and \
-                sum(code[x].count("{") - code[x].count("}") for x in range(k, i)) > 0:
+        if re.search(r"\b(?:func|init|deinit)\b", code[k]):
+            b = next((x for x in range(k, min(i, k + 12)) if "{" in code[x]), None)
+            if b is not None and sum(code[x][code[x].index("{") if x == b else 0:].count("{") -
+                                     code[x][code[x].index("{") if x == b else 0:].count("}") for x in range(b, i)) > 0:
+                start = k
+                break
+    if start is None:
+        return None
+    for k in range(i - 1, start - 1, -1):
+        if re.search(r"\bvar\s+" + re.escape(name) + r"\b", code[k]):
+            return k if _var_alive(code, k, name, i) else None
+    return None
+
+
+def _var_alive(code, k, name, i):
+    """k줄에서 선언한 `var name`이 i줄에서도 유효한지. 선언 뒤 블록이 먼저 닫히면 끝난 것이고, `if var`, `while var`, `for var`의
+    이름은 그 본문이 닫히면 끝난다."""
+    d = re.search(r"\bvar\s+" + re.escape(name) + r"\b", code[k])
+    cond = re.search(r"\b(?:if|while|for)\b", code[k][:d.start()])
+    depth, opened = 0, False
+    for x in range(k, i):
+        for ch in code[x][d.end() if x == k else 0:]:
+            if ch == "{":
+                depth += 1
+                opened = True
+            elif ch == "}":
+                depth -= 1
+            if depth < 0 or (cond and opened and depth == 0):
+                return False
+    return not cond or opened and depth > 0
+
+
+def _element_is_value(text, code, decl, base, members, root):
+    """`base<members>[key]?.field`가 바꾸는 컬렉션의 원소가 값 타입인지. 원소 타입은 컬렉션 선언(`var items: [K: V]`)에서 읽고,
+    이 파일에 없으면 repo에서 찾는다. `var next = items`처럼 다른 이름을 복사했으면 그 이름의 선언을 본다."""
+    names = members.split(".")[1:]
+    if names:
+        coll = names[-1]
+    else:
+        src = re.search(r"\bvar\s+" + re.escape(base) + r"\s*(?::\s*(\[[^\]=]+\]))?\s*(?:=\s*(?:self\.)?([\w.]+)\s*$)?",
+                        code[decl])
+        if src and src.group(1):
+            return _is_value_name(text, root, _element_of(src.group(1)))
+        if not (src and src.group(2)):
             return False
+        coll = src.group(2).split(".")[-1]
+    pat = re.compile(r"\b(?:var|let)\s+" + re.escape(coll) + r"\s*:\s*(\[[^\]=\n]+\])")
+    for t in [text] + _repo_texts(root):
+        x = pat.search(t)
+        if x:
+            return _is_value_name(text, root, _element_of(x.group(1)))
     return False
+
+
+def _element_of(typ):
+    """`[K: V]`, `[V]`의 V."""
+    inner = typ.strip()[1:-1]
+    return inner.split(":", 1)[1].strip() if ":" in inner else inner.strip()
+
+
+def _is_value_name(text, root, typ):
+    t = re.sub(r"[?!]$", "", typ.strip())
+    if not re.fullmatch(r"[\w.]+", t):
+        return False
+    short = t.split(".")[-1]
+    for src in [text] + _repo_texts(root):
+        if re.search(r"\b(?:class|actor)\s+" + re.escape(short) + r"\b", src):
+            return False
+        if re.search(r"\b(?:struct|enum)\s+" + re.escape(short) + r"\b", src):
+            return True
+    return is_value_type(short)
+
+
+_REPO_TEXTS = {}
+
+
+def _repo_texts(root):
+    """root 아래 Swift 파일 내용들. 숨은 폴더와 테스트, 예제 폴더는 읽지 않는다. 루트마다 한 번만 읽는다."""
+    if not root:
+        return []
+    if root not in _REPO_TEXTS:
+        import os
+        out = []
+        for d, dirs, files in os.walk(root):
+            dirs[:] = sorted(x for x in dirs if not x.startswith(".") and not re.search(r"Tests?$|Sample|Example", x))
+            for f in sorted(files):
+                if f.endswith(".swift"):
+                    try:
+                        out.append(open(os.path.join(d, f), encoding="utf-8", errors="ignore").read())
+                    except OSError:
+                        pass
+        _REPO_TEXTS[root] = out
+    return _REPO_TEXTS[root]
 
 
 # FIELD-04: 직렬 큐 블록 안에서 Task를 만들어, 큐가 지키는 순서가 Task 생성 순서뿐임
@@ -1135,7 +1221,7 @@ RULES = [
      "check": _check_update_unprotected},
     {"id": "FIELD-03", "type": "field", "level": "warning",
      "title": "컬렉션에서 꺼낸 캐시 객체의 참조형 필드를 그 자리에서 바꿈",
-     "check": _check_field_through_subscript},
+     "check": _check_field_through_subscript, "repo": True},
     {"id": "FIELD-04", "type": "field", "level": "warning",
      "title": "직렬 큐 블록 안에서 Task를 만들어 이벤트 처리 순서와 배타성이 깨짐",
      "check": _check_queue_task},

@@ -408,7 +408,9 @@ def _own_statics(block, name, path=None):
         typ, init = x.group(2), (x.group(3) or "").strip()
         ks = kinds.setdefault(x.group(1), [])
         if typ:
-            ks.append(True if re.fullmatch(r"(?:\w+\.)*" + t, typ) else None)
+            # 선언 타입도 초기값처럼 path의 바깥 이름만 앞에 붙일 수 있다. A.Failure 안의 `static let other: B.Failure = .a`는 짧은
+            # 이름만 같은 다른 타입의 값이다 (desk-ios #107 Damon 리뷰).
+            ks.append(True if re.fullmatch(ti if path else r"(?:\w+\.)*" + t, typ) else None)
         elif re.match(ti + r"\s*\(", init):
             ks.append(True)
         else:

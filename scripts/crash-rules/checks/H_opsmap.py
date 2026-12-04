@@ -74,8 +74,9 @@ def _cond_bindings(text, name):
 
 
 def _depth(text):
-    """text를 읽은 뒤 열려 있는 괄호, 대괄호, 중괄호의 수."""
-    return sum(text.count(c) for c in "([{") - sum(text.count(c) for c in ")]}")
+    """text를 읽은 뒤 열려 있는 중괄호의 수. 조건 안 클로저인지만 본다. `if case (let db, _) = (handle, true)`의 괄호 안 패턴은
+    클로저가 아니라 조건의 binding이다 (desk-ios #107 Damon 리뷰)."""
+    return text.count("{") - text.count("}")
 
 
 def _local_live(text, name, at):
