@@ -324,18 +324,41 @@ def _is_value_of(code, thrown, name):
     joined = "\n".join(code)
     if not re.search(r"\b(?:enum|struct|class|actor|typealias)\s+" + re.escape(name.split(".")[-1]) + r"\b", joined):
         # 다만 이 파일의 `extension name`에 선언한 static 멤버(`static let wrapped: Error = Other.a`)는 case가 아니라 다른 오류를
-        # 담을 수 있는 멤버다 (uikit-ios #1535 Codex 리뷰).
-        if any(re.search(r"\bstatic\s+(?:let|var|func)\s+" + re.escape(m.group(1)) + r"\b", block)
-               for block in _extension_blocks(joined, name.split(".")[-1])):
-            return False
+        # 담을 수 있는 멤버다 (uikit-ios #1535 Codex 리뷰). 그 타입의 값을 담는 멤버(`static let example = name()`)만 그 타입의
+        # 값으로 본다 (ai-agent-ios #1077 Codex 리뷰).
+        blocks = list(_extension_blocks(joined, name.split(".")[-1]))
+        if any(re.search(r"\bstatic\s+(?:let|var|func)\s+" + re.escape(m.group(1)) + r"\b", block) for block in blocks):
+            return any(m.group(1) in _own_statics(block, name.split(".")[-1]) for block in blocks)
         # repo의 다른 파일에서 그 타입을 찾으면 그 선언을 따른다. 거기서 static 멤버로 선언했으면 case가 아니고, case로 선언한
-        # 것만 그 타입의 값이다 (sendbird/ios-toolbox #26, ai-agent-ios #1077, #1078 Kai 리뷰). repo에 선언이 없으면(다른 모듈의
-        # 타입) 지금처럼 그 타입의 값으로 본다.
+        # 것만 그 타입의 값이다 (sendbird/ios-toolbox #26, ai-agent-ios #1077, #1078 Kai 리뷰). static 멤버라도 그 타입의 값을
+        # 담으면(`static let example = name()`) 그 타입의 값이다 (ai-agent-ios #1077 Codex 리뷰). repo에 선언이 없으면(다른
+        # 모듈의 타입) 지금처럼 그 타입의 값으로 본다.
         found = _type_members(name.split(".")[-1])
         if found and found[0]:
-            return m.group(1) not in found[2] and m.group(1) in found[1]
+            if m.group(1) in found[2]:
+                return m.group(1) in found[3]
+            return m.group(1) in found[1]
         return True
-    return m.group(1) in _enum_cases(code, name)
+    short = name.split(".")[-1]
+    return m.group(1) in _enum_cases(code, name) or any(
+        m.group(1) in _own_statics(block, short)
+        for block in _extension_blocks(joined, short, "extension|enum|struct|class|actor"))
+
+
+def _own_statics(block, name):
+    """block에 선언한 static 멤버 중 name 타입의 값을 담는 것들의 이름. `static let a = name(…)`, `= name.b`,
+    `static let a: name = …`, `static func a(…) -> name`처럼 선언 타입이나 초기값이 name(또는 Self)인 것만 고른다.
+    `static let wrapped: Error = Other.a`는 다른 오류를 담을 수 있어 고르지 않는다."""
+    t = r"(?:" + re.escape(name) + r"|Self)"
+    out = set()
+    for x in re.finditer(r"\bstatic\s+(?:let|var)\s+(\w+)\s*(?::\s*([\w.]+)\s*)?(?:=\s*([^\n]*))?", block):
+        typ, init = x.group(2), (x.group(3) or "").strip()
+        if (re.fullmatch(r"(?:\w+\.)*" + t, typ) if typ else re.match(t + r"\s*(?:\(|\.\w+)", init)):
+            out.add(x.group(1))
+    for x in re.finditer(r"\bstatic\s+func\s+(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?:throws\s*)?->\s*(?:\w+\.)*" + t + r"\b(?!\s*[?!])",
+                         block):
+        out.add(x.group(1))
+    return out
 
 
 # 다른 파일의 타입 선언을 찾을 repo 루트. scan.py가 TWICE-02를 부를 때만 넘긴다(_check_leave_before_enter).
@@ -360,13 +383,14 @@ def _repo_swift(root):
 
 
 def _type_members(name):
-    """repo의 Swift 파일에서 타입 name의 (선언이 있는지, enum case 이름들, 타입 본문과 extension의 static 멤버 이름들).
+    """repo의 Swift 파일에서 타입 name의 (선언이 있는지, enum case 이름들, 타입 본문과 extension의 static 멤버 이름들,
+    그중 name 타입의 값을 담는 static 멤버 이름들).
     repo 루트를 모르면 None."""
     root = _REPO["root"]
     if not root:
         return None
     if (root, name) not in _TYPE_MEMBERS:
-        found, cases, statics = False, set(), set()
+        found, cases, statics, own = False, set(), set(), set()
         decl = re.compile(r"\b(?:enum|struct|class|actor)\s+" + re.escape(name) + r"\b")
         for text in _repo_swift(root):
             if name not in text:
@@ -378,7 +402,8 @@ def _type_members(name):
                 cases |= _enum_cases(code, name)
             for block in _extension_blocks(joined, name, "extension|enum|struct|class|actor"):
                 statics |= set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", block))
-        _TYPE_MEMBERS[(root, name)] = (found, cases, statics)
+                own |= _own_statics(block, name)
+        _TYPE_MEMBERS[(root, name)] = (found, cases, statics, own)
     return _TYPE_MEMBERS[(root, name)]
 
 
