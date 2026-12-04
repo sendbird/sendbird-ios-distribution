@@ -82,18 +82,54 @@ def _uint_raw_hash(path, text, lines, code):
             yield i + 1, "UInt rawValue를 Int(rawValue)로 바꿈. UInt.max에서 종료"
 
 
+def _receiver(line, at):
+    """at 위치에서 시작하는 메서드 이름 앞에 붙은 수신 객체 이름. 없으면 self로 본다."""
+    m = re.search(r"([\w.]+)\.$", line[:at])
+    r = m.group(1) if m else "self"
+    return r[5:] if r.startswith("self.") else r
+
+
 def _replace_then_old_range(path, text, lines, code):
-    # replaceCharacters(in: m.range, ...) 바로 뒤에 같은 m.range로 속성을 붙이면, 치환으로 짧아진 문자열의 범위를 넘는다.
+    # replaceCharacters(in: m.range, ...) 뒤에 같은 문자열에 같은 m.range로 속성을 붙이면, 치환으로 짧아진 문자열의 범위를 넘는다.
+    # 치환한 줄이 있는 블록이 끝나거나 12줄이 지나면 그만 본다.
     for i, l in enumerate(code):
         m = re.search(r"\breplaceCharacters\(\s*in:\s*(\w+)\.range\b", l)
         if not m: continue
-        for j in range(i + 1, min(i + 4, len(code))):
-            # 같은 이름을 다시 바인딩하거나 대입하면 지금 문자열에서 다시 찾은 범위다 (ai-agent-ios #1077 Codex, Damon 리뷰).
-            if re.search(r"(?:\b(?:let|var)\s+|(?<![\w.])(?=\w+\s*=[^=]))" + re.escape(m.group(1)) + r"\b\s*(?::[^=]*)?=(?!=)",
-                         code[j]):
+        name, recv = re.escape(m.group(1)), _receiver(l, m.start())
+        bind = re.compile(r"(?:\b(?:let|var)\s+|(?<![\w.])(?=\w+\s*=[^=]))" + name + r"\b\s*(?::[^=]*)?=(?!=)")
+        use = re.compile(r"\.(addAttribute|addAttributes|setAttributes)\(.*range:\s*" + name + r"\.range\b")
+        depth, fresh = 0, None  # fresh: 다시 찾은 범위가 유효한 가장 얕은 깊이
+        for j in range(i + 1, min(i + 13, len(code))):
+            line, pos, out = code[j], 0, False
+            for k in sorted([x.start() for x in bind.finditer(line)] + [x.start() for x in use.finditer(line)]
+                            + [x.start() for x in re.finditer(r"[{}]", line)]):
+                d = depth + line[pos:k].count("{") - line[pos:k].count("}")
+                depth, pos = d, k
+                if line[k] in "{}":
+                    continue  # 괄호 자신은 다음 자리에서 센다
+                if fresh is not None and depth < fresh:
+                    fresh = None
+                if depth < 0:
+                    out = True
+                    break
+                if bind.match(line, k):
+                    # 같은 이름을 다시 바인딩하거나 대입하면 그 자리의 블록 안에서는 지금 문자열에서 다시 찾은 범위다.
+                    # `if let`과 `while let`은 이어지는 블록 안에서만 유효하다 (ai-agent-ios #1077 Codex, Damon 리뷰,
+                    # chat-ios #1891, ai-agent-ios #1078 Damon 리뷰).
+                    scoped = re.search(r"\b(?:if|while)\s+(?:case\s+)?$", line[:k])
+                    level = depth + 1 if scoped else depth
+                    fresh = level if fresh is None else min(fresh, level)
+                    continue
+                # 치환한 문자열과 속성을 붙이는 문자열이 다르면 범위가 그대로다 (ai-agent-ios #1077 Codex 리뷰).
+                if fresh is None and _receiver(line, k + 1) == recv:
+                    yield j + 1, "치환 전 match.range로 속성을 붙임. 치환 뒤 문자열이 짧아지면 NSRangeException"
+            if out:
                 break
-            if re.search(r"\.(addAttribute|addAttributes|setAttributes)\(.*range:\s*" + re.escape(m.group(1)) + r"\.range\b", code[j]):
-                yield j + 1, "치환 전 match.range로 속성을 붙임. 치환 뒤 문자열이 짧아지면 NSRangeException"
+            depth += line[pos:].count("{") - line[pos:].count("}")
+            if fresh is not None and depth < fresh:
+                fresh = None
+            if depth < 0:
+                break
 
 
 def _constraint_in_layout(path, text, lines, code):
@@ -109,16 +145,23 @@ def _constraint_in_layout(path, text, lines, code):
             if opened and depth <= 0: break
 
 
-# NUM-02: 64비트 정수의 최댓값을 Double로 바꾼 상한. `.nextDown`으로 한 칸 내린 것은 뺀다.
-# Double(Int.max), Double(Int64.max)는 2^63이라 UInt, UInt64 범위 안이다. Double(UInt.max), Double(UInt64.max)는 2^64라
-# 어느 정수 범위도 넘는다 (ai-agent-ios #1078 Codex 리뷰).
-# 상한을 2 이상의 정수로 나누거나 1보다 작은 수를 곱한 `Double(Int.max) / 2`는 2^62 이하라 뺀다. `- 1`처럼 더하고 빼는 것은
-# 반올림돼 여전히 2^63이라 남긴다 (ai-agent-ios #1077, #1078 Codex 리뷰).
-_NOT_NEXT_DOWN = r"[ \t]*\)(?![ \t]*\.nextDown\b)(?![ \t]*(?:/[ \t]*(?:[2-9]|[1-9][0-9])|\*[ \t]*0?\.[0-9]))"
-_DOUBLE_INT_MAX = r"Double\([ \t]*Int(?:64)?\.max" + _NOT_NEXT_DOWN
-_DOUBLE_UINT_MAX = r"Double\([ \t]*UInt(?:64)?\.max" + _NOT_NEXT_DOWN
-_ANY_INT = r"\bU?Int(?:8|16|32|64)?\("
-_BELOW_2_63 = r"\b(?:Int(?:8|16|32|64)?|UInt(?:8|16|32))\("
+# NUM-02: 64비트 정수의 최댓값을 Double로 바꾼 상한. Double(Int.max), Double(Int64.max)는 2^63이고
+# Double(UInt.max), Double(UInt64.max)는 2^64다. 상한이 바꾸는 정수 범위를 넘는지는 정수 종류마다 다르다
+# (chat-ios #1891, uikit-ios #1535, ai-agent-ios #1077, #1078 Damon 리뷰).
+#   - Int, Int64: 2^63 상한은 `.nextDown`으로 한 칸 내리거나, 마지막에 2 이상의 수로 나누거나 1보다 작은 수를 곱하면 범위 안이다.
+#     2^64 상한은 `.nextDown`, `/ 2`, `* 0.5`를 거쳐도 2^63 이상이라 건다.
+#   - UInt, UInt64: 2^63 상한은 범위 안이다. 2^64 상한은 Int, Int64의 2^63 상한처럼 판단한다 (ai-agent-ios #1078 Codex 리뷰).
+#   - Int32 이하: 64비트 상한은 줄여도 범위를 넘으므로 모두 건다.
+# 줄인 뒤 `/ 2 * 2`, `/ 2 - 1`처럼 다른 연산이 이어지면 줄인 것으로 보지 않는다. `- 1`도 반올림돼 2^63이라 건다.
+_MAX_S = r"Double\([ \t]*Int(?:64)?\.max[ \t]*\)"
+_MAX_U = r"Double\([ \t]*UInt(?:64)?\.max[ \t]*\)"
+_LOWERED = (r"(?![ \t]*\.nextDown\b)(?![ \t]*(?:/[ \t]*(?:[2-9]|[1-9][0-9])(?:\.[0-9]+)?|\*[ \t]*0?\.[0-9]+)"
+            r"[ \t\n]*[),])")
+# `Int(exactly:)`은 범위 밖이면 nil을 돌려줘 종료하지 않는다 (ai-agent-ios #1077, #1078 Codex 리뷰).
+_EXACT = r"(?![ \t\n]*exactly[ \t\n]*:)"
+_TO_SMALL = r"\b(?:Int|UInt)(?:8|16|32)\(" + _EXACT
+_TO_S64 = r"\bInt(?:64)?\(" + _EXACT
+_TO_U64 = r"\bUInt(?:64)?\(" + _EXACT
 
 # 괄호 안쪽으로만 들어가는 글자들. 괄호가 아닌 글자(줄바꿈 포함), 짝이 맞는 괄호 묶음(두 겹까지), 여는 괄호는 지나가고
 # 닫는 괄호 하나는 지나가지 않는다. 그래서 `Int64(max(0, min(…)))`, `Int(round(min(…)))`, 여러 줄 변환처럼 정수 변환의
@@ -136,7 +179,8 @@ def _num02(target, bound, g):
     사이에 같은 이름을 다시 선언하거나 다른 func가 시작하면 그 변수가 아니다."""
     back = "\\" + g
     other = r"(?![^\n]*\b(?:(?:let|var)[ \t]+" + back + r"\b|func\b))"
-    in_min = r"min\(" + _IN + r"[(,][ \t\n]*" + bound
+    # 상한은 min의 첫 인자여도 된다 (ai-agent-ios #1077, #1078 Damon 리뷰).
+    in_min = r"min\((?:" + _IN + r"[(,])?[ \t\n]*" + bound
     return (target + _IN + in_min
             + r"|(?<![\w.])(\w+)(?:[ \t]*:[ \t]*\w+)?[ \t]*=[ \t]*" + in_min
             + r"(?:[^\n]*\n(?:" + other + r"[^\n]*\n){0,4}?" + other + r")?[^\n]*?" + target + _IN
@@ -155,7 +199,9 @@ RULES = [
     # 여러 줄에 걸치므로 파일 전체에 건다. SwiftLint도 같은 정규식을 쓴다. 바꾸는 정수가 상한을 담을 수 있으면 걸지 않는다.
     {"id": "NUM-02", "type": "input", "level": "error", "title": "Double(64비트 정수.max)를 상한으로 써서 다시 정수로 바꿈",
      "files": SDK, "skip_files": SKIP, "multiline": True,
-     "regex": _num02(_BELOW_2_63, _DOUBLE_INT_MAX, "1") + "|" + _num02(_ANY_INT, _DOUBLE_UINT_MAX, "2")},
+     "regex": "|".join([_num02(_TO_SMALL, r"Double\([ \t]*U?Int(?:64)?\.max[ \t]*\)", "1"),
+                        _num02(_TO_S64, _MAX_S + _LOWERED, "2"), _num02(_TO_S64, _MAX_U, "3"),
+                        _num02(_TO_U64, _MAX_U + _LOWERED, "4")])},
     # NUM-03: 초, 타임아웃, 남은 시간 값을 확인 없이 정수로 바꿈. NaN, 무한대, 범위 밖이면 종료
     {"id": "NUM-03", "type": "input", "level": "warning", "title": "시간 값(초, 타임아웃, 남은 시간)을 확인 없이 정수로 바꿈",
      "files": SDK, "skip_files": SKIP, "context": 3,

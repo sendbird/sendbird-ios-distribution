@@ -37,11 +37,24 @@ class Blocks:
         self.lock_depth = []  # 가장 안쪽 lock()을 부른 곳의 블록 깊이. 잠금 밖이면 None
         stack, lock_depths = [], []
         prev = ""
-        # `attributes: .concurrent`로 만든 큐 이름. 이 큐의 일반 async, sync 블록은 동시에 돌 수 있어 보호가 아니다
-        # (ai-agent-ios #1078 Codex 리뷰).
-        self.concurrent = set(re.findall(
-            r"\b(?:let|var)\s+(\w+)\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\((?:[^()]|\([^()]*\))*?\battributes:\s*"
-            r"(?:\[[^\]]*)?\.concurrent\b", "\n".join(code)))
+        # `attributes: .concurrent`로 만든 큐의 일반 async, sync 블록은 동시에 돌 수 있어 보호가 아니다
+        # (ai-agent-ios #1078 Codex 리뷰). 같은 파일에 같은 이름의 큐가 여럿이면 쓰는 자리를 감싼 가장 안쪽 블록의 선언을
+        # 따른다 (chat-ios #1891, uikit-ios #1535 Damon 리뷰).
+        joined = "\n".join(code)
+        self.offsets = [0]
+        for line in code:
+            self.offsets.append(self.offsets[-1] + len(line) + 1)
+        pairs, opened = [], []
+        for k, ch in enumerate(joined):
+            if ch == "{":
+                opened.append(k)
+            elif ch == "}" and opened:
+                pairs.append((opened.pop(), k))
+        self.queues = []  # (이름, 감싼 블록의 여는 자리, 닫는 자리, concurrent인지)
+        for m in re.finditer(r"\b(?:let|var)\s+(\w+)\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\(((?:[^()]|\([^()]*\))*)\)", joined):
+            enc = [p for p in pairs if p[0] < m.start() < p[1]]
+            o, c = max(enc) if enc else (-1, len(joined))
+            self.queues.append((m.group(1), o, c, bool(re.search(r"\battributes:\s*(?:\[[^\]]*)?\.concurrent\b", m.group(2)))))
         for i, line in enumerate(code):
             self.start.append(list(stack))
             ev = []
@@ -71,7 +84,7 @@ class Blocks:
                             if re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bsubscript\b", code[k]):
                                 head = code[k].split("{")[0]
                                 break
-                    kind = self._kind(head, stack, prev if head is not prev else "", self.concurrent)
+                    kind = self._kind(head, stack, prev if head is not prev else "", self._concurrent_at(i, c))
                     stack.append(kind)
                     ev.append((c, "push", kind))
                 elif ch == "}":
@@ -87,6 +100,21 @@ class Blocks:
             if line.strip():
                 prev = line
 
+    def _concurrent_at(self, i, c):
+        """i줄 c열에서 concurrent 큐인 이름들. 그 자리를 감싼 가장 안쪽 선언을 따른다. 감싼 선언이 없으면
+        (`extension`에서 쓰는 경우 등) 그 이름의 선언이 모두 concurrent일 때만 concurrent로 본다."""
+        at = self.offsets[i] + c
+        out = set()
+        for name in {q[0] for q in self.queues}:
+            decls = [q for q in self.queues if q[0] == name]
+            inner = [q for q in decls if q[1] < at < q[2]]
+            if inner:
+                if max(inner, key=lambda q: q[1])[3]:
+                    out.add(name)
+            elif all(q[3] for q in decls):
+                out.add(name)
+        return out
+
     @staticmethod
     def _kind(head, stack, prev="", concurrent=()):
         t = TASK_OPEN.search(head)
@@ -94,11 +122,13 @@ class Blocks:
             return "task_detached" if t.group(3) == "detached" else "task"
         if SYNC_OPEN.search(head) and not re.search(r"\.global\s*\([^{]*$", head):
             q = re.search(r"\b(\w+)\s*\??\.(?:a?sync|addOperation)\b[^{]*$", head)
-            if not (q and q.group(1) in concurrent and not re.search(r"flags:\s*\.barrier", head)):
+            # barrier는 `flags: .barrier`나 `flags: [.barrier, …]`로 쓴다 (chat-ios #1891 Damon 리뷰).
+            if not (q and q.group(1) in concurrent and not re.search(r"flags:\s*(?:\.barrier|\[[^\]]*\.barrier)", head)):
                 return "sync"
         # 보호가 아닌 큐(global 큐, concurrent 큐의 일반 블록)로 넘긴 async 블록은 바깥 큐와 잠금 밖에서 돈다.
         # Task.detached처럼 바깥 보호와 actor를 잇지 않는다 (ai-agent-ios #1078 Codex 리뷰).
-        if re.search(r"\.(?:async|asyncAfter)\b[^{]*$", head) and not re.search(r"\.sync\b", head):
+        # `queue.sync { DispatchQueue.global().async {`처럼 한 줄에 있으면 마지막 `{` 앞 문장만 본다 (ai-agent-ios #1078 Damon 리뷰).
+        if re.search(r"\.(?:async|asyncAfter)\b[^{]*$", head) and not re.search(r"\.sync\b", re.split(r"[{}]", head)[-1]):
             return "async"
         if TYPE_OPEN.search(head) and not re.search(r"\bin\s*$", head):
             if re.search(r"@MainActor", head) or re.match(r"\s*@MainActor\s*$", prev):

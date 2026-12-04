@@ -93,10 +93,24 @@ def _stored_closures(code, b, e):
     out = []
     rx = re.compile(r"\bDispatchWorkItem\b[^{\n]*\{|(?<![=!<>])=\s*\{|\bfunc\s+\w+\b[^{\n]*\{")
     for j in range(b, e + 1):
+        # `{`를 선언 다음 줄에 둔 지역 함수 (ai-agent-ios #1078 Damon 리뷰). 사이에 다른 선언이나 `}`가 있으면 본문이 없는 것이다.
+        for m in re.finditer(r"\bfunc\s+(\w+)\b[^{\n]*$", code[j]):
+            if j == b and _open_before(code, j, m.start(), b) is None:
+                continue
+            br = _first_brace(code, j + 1, 0, 4)
+            if not br or br[0] > e:
+                continue
+            between = "\n".join([code[j][m.end():]] + code[j + 1:br[0]] + [code[br[0]][:br[1]]])
+            if re.search(r"\b(?:func|init|var|let|class|struct|enum|protocol|extension|case)\b|\}", between):
+                continue
+            body = _close_of(code, br[0], br[1], e)
+            if body:
+                out.append((m.group(1), br[0], br[1], body[0], body[1]))
         for m in rx.finditer(code[j]):
             if m.group(0).startswith("func"):
-                # 지역 함수 본문은 부르는 자리에서 돈다 (ai-agent-ios #1078 Codex 리뷰). b줄은 바깥 함수 자신의 선언일 수 있다.
-                if j == b and re.match(r"\s*(?:[\w@()]+\s+)*func\b", code[j]) and code[j].count("{") == 1:
+                # 지역 함수 본문은 부르는 자리에서 돈다 (ai-agent-ios #1078 Codex 리뷰). b줄에서 아직 열린 `{`가 앞에 없는
+                # `func`는 바깥 함수 자신의 선언이다. 같은 줄에 defer나 attribute가 있어도 같다 (chat-ios #1891 Damon 리뷰).
+                if j == b and _open_before(code, j, m.start(), b) is None:
                     continue
                 ci = m.end() - 1
                 body = _close_of(code, j, ci, e)
@@ -135,6 +149,16 @@ def _stored_closures(code, b, e):
     return out
 
 
+def _is_local_func(code, x):
+    """_stored_closures의 항목 x가 지역 함수 `func name() { }`의 본문인지."""
+    name, j, c = x[0], x[1], x[2]
+    if name is None:
+        return False
+    rx = r"\bfunc\s+" + re.escape(name) + r"\b[^{}]*$"
+    head = code[j][:c]
+    return bool(re.search(rx, head) or (not head.strip() and j > 0 and re.search(rx, code[j - 1])))
+
+
 def _inside(spans, j, c):
     return any((sj < j or (sj == j and sc < c)) and (j < ej or (j == ej and c < ec)) for _, sj, sc, ej, ec in spans)
 
@@ -157,6 +181,8 @@ def _first_run(code, name, ej, ec, e, stored, seen=frozenset()):
             before, after = code[j][:m.start()], code[j][m.end():]
             if re.match(r"\s*:", after) and re.search(r"[(,]\s*$", before):
                 continue
+            if re.search(r"\bfunc\s+$", before):
+                continue  # 지역 함수 선언의 이름
             # `item.isCancelled`, `item.notify(...)`, `item.cancel()`처럼 `.perform()`이 아닌 멤버 접근은 실행이 아니다
             # (sendbird-ios-distribution #151, chat-ios #1891 Damon 리뷰).
             mem = re.match(r"\s*[?!]?\s*\.\s*(\w+)", after)
@@ -256,7 +282,28 @@ def _is_closure_brace(code, j, k):
     return rest.count("(") > rest.count(")")
 
 
-def _exits_scope(code, j, k, scope, kw="return", labeled=False):
+def _catches_all(code, o):
+    """o의 `{`로 여는 do 블록 뒤에 모든 오류를 받는 catch(`catch {`, `catch let error {`)가 있는지."""
+    c = _close_of(code, o[0], o[1], len(code) - 1)
+    while c is not None:
+        line, off = c[0], c[1] + 1
+        if not code[line][off:].strip() and line + 1 < len(code):
+            line, off = line + 1, 0
+        m = re.match(r"\s*catch\b", code[line][off:])
+        if not m:
+            return False
+        br = _first_brace(code, line, off + m.end())
+        if br is None:
+            return False
+        pattern = "\n".join([code[line][off + m.end():]] + code[line + 1:br[0]] + [code[br[0]][:br[1]]]) \
+            if br[0] > line else code[line][off + m.end():br[1]]
+        if re.fullmatch(r"\s*(?:(?:let|var)\s+\w+\s*)?", pattern):
+            return True
+        c = _close_of(code, br[0], br[1], len(code) - 1)
+    return False
+
+
+def _exits_scope(code, j, k, scope, kw="return", label=None):
     """(j, k)의 return, throw, break, continue가 scope 블록을 빠져나가는지. 사이에 클로저가 있으면 클로저만 끝낸다.
     이름표 없는 break와 continue는 사이에 있는 안쪽 반복문까지만 끝내고, break는 사이의 switch까지만 끝낸다
     (desk-ios #107 Damon 리뷰). catch가 붙은 do 안의 throw는 그 catch에서 끝난다 (ai-agent-ios #1077 Damon 리뷰)."""
@@ -270,13 +317,20 @@ def _exits_scope(code, j, k, scope, kw="return", labeled=False):
         head = code[o[0]][:o[1]]
         if not head.strip() and o[0] > 0:
             head = code[o[0] - 1]
-        # catch가 붙은 do 블록 안의 throw는 그 catch로 가서 블록을 빠져나가지 않는다 (ai-agent-ios #1077 Damon 리뷰).
-        if kw in ("throw", "try") and re.search(r"(?:^|[\s}])do\s*$", head):
-            c = _close_of(code, o[0], o[1], len(code) - 1)
-            nxt = (code[c[0]][c[1] + 1:] + " " + (code[c[0] + 1] if c and c[0] + 1 < len(code) else "")) if c else ""
-            if re.match(r"\s*catch\b", nxt):
+        # 모든 오류를 받는 catch가 붙은 do 블록 안의 throw는 그 catch로 가서 블록을 빠져나가지 않는다
+        # (ai-agent-ios #1077 Damon 리뷰). `catch Failure.a`, `catch let e where ok`만 있으면 다른 오류는 do 밖으로 나간다
+        # (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
+        if kw in ("throw", "try") and re.search(r"(?:^|[\s}])do\s*$", head) and _catches_all(code, o):
+            return False
+        if kw in ("break", "continue") and label:
+            # `break outer`와 `continue outer`는 이름표를 붙인 문장까지만 끝낸다. 이름표는 윗줄에 따로 있어도 된다
+            # (chat-ios #1891 Damon 리뷰).
+            h = head
+            if o[0] > 0 and re.match(r"\s*(?:for|while|repeat|do|if|switch)\b", h):
+                h = code[o[0] - 1] + " " + h
+            if re.search(r"(?<![\w.])" + re.escape(label) + r"\s*:\s*(?:for|while|repeat|do|if|switch)\b[^{}]*$", h):
                 return False
-        if kw in ("break", "continue") and not labeled:
+        if kw in ("break", "continue") and not label:
             if re.search(r"(?:^|[\s}])(?:for|while|repeat)\b[^{}]*$", head):
                 return False
             if kw == "break" and re.search(r"(?:^|[\s}])switch\b[^{}]*$", head):
@@ -302,9 +356,9 @@ def _defer_runs(code, b, e):
             for jj in range(body[0], end[0] + 1):
                 # 밖으로 던지는 `try`도 블록을 끝낼 수 있다. `try?`와 `try!`는 던지지 않는다 (auth-ios #234 Damon 리뷰).
                 for x in re.finditer(r"\b(return|throw|break|continue|try(?![?!]))\b([ \t]+\w+)?", code[jj]):
-                    labeled = x.group(1) in ("break", "continue") and bool(x.group(2))
+                    label = x.group(2).strip() if x.group(1) in ("break", "continue") and x.group(2) else None
                     if (jj, x.start()) > body and (jj, x.start()) < run and _exits_scope(
-                            code, jj, x.start(), scope, x.group(1), labeled):
+                            code, jj, x.start(), scope, x.group(1), label):
                         run = (jj, x.start())
                         break
                 if run != end:
@@ -313,18 +367,72 @@ def _defer_runs(code, b, e):
     return out
 
 
+def _if_chain(code, o, b, e):
+    """o의 `{`가 if/else 사슬의 한 분기면 (사슬의 첫 `{`, [(분기의 여는 자리, 닫는 자리)], 마지막이 else인지). 아니면 None.
+    `} else {`나 `}` 다음 줄의 `else {`를 잇는다."""
+    cur = o
+    while True:
+        line = code[cur[0]]
+        m = re.search(r"\belse\b[^{}]*$", line[:cur[1]])
+        if not m:
+            break
+        jj, kk = cur[0], line[:m.start()].rstrip()
+        if not kk and jj > b:
+            jj, kk = jj - 1, code[jj - 1].rstrip()
+        if not kk.endswith("}"):
+            return None
+        cur = _open_before(code, jj, len(kk) - 1, b)
+        if cur is None:
+            return None
+    first = cur
+    if not re.search(r"(?:^|[\s}(])if\b(?!\s*:)", _brace_head(code, *first)):
+        return None
+    branches, cur, last_else = [], first, False
+    while True:
+        c = _close_of(code, cur[0], cur[1], e)
+        if c is None:
+            return None
+        branches.append((cur, c))
+        line, off = c[0], c[1] + 1
+        if not code[line][off:].strip() and line + 1 <= e:
+            line, off = line + 1, 0
+        m = re.match(r"\s*else\b", code[line][off:])
+        if not m:
+            break
+        last_else = bool(re.match(r"\s*\{", code[line][off + m.end():]))
+        cur = _first_brace(code, line, off + m.end())
+        if cur is None:
+            return None
+    return first, branches, last_else
+
+
 def _reaches(code, en, at, b, e):
     """en 자리의 enter가 at까지 이어지는지. en을 감싼 가장 안쪽 블록이 at보다 먼저 닫히면 조건이나 반복 안의 enter라
-    at에서는 지나지 않았을 수 있다."""
+    at에서는 지나지 않았을 수 있다. 다음 블록은 조건 없이 도는 것으로 보고 바깥 블록으로 이어서 본다.
+    - do 블록과 `queue.sync { }`: 블록 안에서 enter 앞에 던지는 코드가 없을 때 (ai-agent-ios #1077 Codex 리뷰,
+      chat-ios #1891, uikit-ios #1535 Damon 리뷰)
+    - 마지막이 else인 if/else 사슬: 모든 분기가 바로 안에서 같은 group을 enter할 때 (auth-ios #234, uikit-ios #1535 Damon 리뷰)"""
+    g = re.match(r"([\w.]*\w)\.enter\(\)", code[en[0]][en[1]:]).group(1)
+    enter = re.compile(r"(?<![\w.])(?:self\.)?" + re.escape(_qname(g)) + r"\.enter\(\)")
     o = _open_before(code, en[0], en[1], b)
-    # do 블록은 조건 없이 돈다. 블록 안에서 enter 앞에 던지는 코드가 없으면 바깥 블록으로 이어서 본다
-    # (ai-agent-ios #1077 Codex 리뷰).
-    while o is not None and re.search(r"(?:^|[\s}])do\s*$", code[o[0]][:o[1]] or (code[o[0] - 1] if o[0] else "")):
-        between = "\n".join([code[o[0]][o[1] + 1:]] + code[o[0] + 1:en[0]] + [code[en[0]][:en[1]]]) if en[0] > o[0] \
-            else code[o[0]][o[1] + 1:en[1]]
-        if re.search(r"\btry(?![?!])|\bthrow\b", between):
-            break
-        o = _open_before(code, o[0], o[1], b)
+    while o is not None:
+        head = code[o[0]][:o[1]] or (code[o[0] - 1] if o[0] else "")
+        if re.search(r"(?:^|[\s}])do\s*$", head) or re.search(r"\.sync\s*(?:\([^()]*\))?\s*$", head):
+            between = "\n".join([code[o[0]][o[1] + 1:]] + code[o[0] + 1:en[0]] + [code[en[0]][:en[1]]]) if en[0] > o[0] \
+                else code[o[0]][o[1] + 1:en[1]]
+            if re.search(r"\btry(?![?!])|\bthrow\b", between):
+                break
+            o = _open_before(code, o[0], o[1], b)
+            continue
+        chain = _if_chain(code, o, b, e)
+        if chain and chain[2] and all(
+                any(_open_before(code, j, x.start(), b) == op
+                    for j in range(op[0], cl[0] + 1) for x in enter.finditer(code[j])
+                    if op < (j, x.start()) < cl)
+                for op, cl in chain[1]):
+            o = _open_before(code, chain[0][0], chain[0][1], b)
+            continue
+        break
     if o is None:
         return True
     c = _close_of(code, o[0], o[1], e)
@@ -359,10 +467,15 @@ def _check_leave_before_enter(path, text, lines, code):
                         yield j + 1, f"{g}.leave()가 {g}.enter()보다 먼저 나옴. enter 없이 leave하면 dispatch_group_leave 불균형으로 종료"
                     continue
                 # 만들어 두고 나중에 실행하는 클로저 안: 선언 위치가 아니라 처음 부르거나 넘기는 자리가 실행 순서다
-                cname, _, _, ej, ec = owner[-1]
+                cname, sj, sc, ej, ec = owner[-1]
                 if cname is None:
                     continue
-                run = _first_run(code, cname, ej, ec, e, [x for x in stored if x is not owner[-1]])
+                if _is_local_func(code, owner[-1]):
+                    # Swift는 지역 함수를 선언보다 먼저 부를 수 있다. 바깥 함수 처음부터 찾고, 자기 본문 안의 호출은 뺀다
+                    # (uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
+                    run = _first_run(code, cname, b, -1, e, stored)
+                else:
+                    run = _first_run(code, cname, ej, ec, e, [x for x in stored if x is not owner[-1]])
                 if run and run < first_enter[g]:
                     yield (run[0] + 1, f"{cname} 실행이 {g}.enter()보다 먼저 나옴. 그 안의 {g}.leave()가 enter 없이 불려 "
                            f"dispatch_group_leave 불균형으로 종료", (j + 1,))
