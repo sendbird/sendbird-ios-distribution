@@ -714,6 +714,7 @@ FIELD_THROUGH_SUBSCRIPT = re.compile(r"\b(\w+)((?:\.\w+)*)\[[^\]]+\]\?\.\w+\s*(=
 
 
 def _check_field_through_subscript(path, text, lines, code, root=None):
+    b = None
     for i, l in enumerate(code):
         m = FIELD_THROUGH_SUBSCRIPT.search(l)
         if not m:
@@ -721,6 +722,15 @@ def _check_field_through_subscript(path, text, lines, code, root=None):
         rhs = m.group(4).strip()
         # Bool, 숫자 대입은 단어 크기라 해제된 메모리를 읽지 않는다
         if re.fullmatch(r"(true|false|-?\d+(\.\d+)?)", rhs):
+            continue
+        # actor의 격리된 메서드가 바꾸는 인스턴스 저장소는 actor가 한 번에 하나씩 바꾼다. Task.detached나 다른 큐로 넘긴 블록과
+        # static 저장소는 지켜 주지 않는다 (ai-agent-ios #1078 Codex 리뷰, v2 MessageCollectionService.swift 734행과 787행).
+        b = b or Blocks(code)
+        st = b.stack_at(i, m.start(1))
+        t = max((n for n, k in enumerate(st) if k in ("task", "task_detached", "async")), default=-1)
+        static = m.group(1) == "Self" or m.group(1)[:1].isupper()
+        if any(k in (("type_main",) if static else ("type_main", "type_actor"))
+               for k in st[t + 1 if t >= 0 and st[t] in ("task_detached", "async") else 0:]):
             continue
         base = m.group(1)
         # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다. 다만 이미 끝난 블록 안의 `var items`는

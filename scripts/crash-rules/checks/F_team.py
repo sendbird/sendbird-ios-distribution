@@ -201,19 +201,20 @@ def _receiving_clause(code, a, c, val, at=None, full=False):
     # case다. `Failure()`나 함수처럼 값을 알 수 없으면 catch의 모양과 비교하지 않고 받는다고 본다 (auth-ios #234 Damon 리뷰).
     # 멤버는 타입의 전체 경로로 찾는다. 같은 파일의 `B.Failure.a` static이 `A.Failure.a` case를 가리지 않는다
     # (ai-agent-ios #1077, uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
-    scopes = _scopes_at(joined, sum(len(x) + 1 for x in code[:at[0]]) + at[1]) if at is not None else []
+    pos = sum(len(x) + 1 for x in code[:at[0]]) + at[1] if at is not None else None
+    scopes = _scopes_at(joined, pos) if at is not None else []
     vt = None
 
     def real(name):
         # catch 쪽 이름도 throw 쪽과 같이 푼다. `catch Alias.a`는 `typealias Alias = Failure`의 `Failure.a`다
         # (uikit-ios #1535 Damon 리뷰). 감싼 타입을 모르는 `Self`는 그대로 둔다.
-        out = _real_type(joined, name, scopes[0] if scopes else "")
+        out = _real_type(joined, name, scopes[0] if scopes else "", pos)
         return name if out.startswith(".") or not out else out
     if v:
         owner, member = v.group(1).rsplit(".", 1)
         # `throw Self.stopped`의 Self는 던진 자리를 감싼 타입이다. 감싼 타입을 모르면 값을 모르는 것으로 본다
         # (ai-agent-ios #1077 Codex, Damon 리뷰, chat-ios #1891 Damon 리뷰).
-        owner = _real_type(joined, owner, scopes[0] if scopes else "")
+        owner = _real_type(joined, owner, scopes[0] if scopes else "", pos)
         # 던진 자리를 감싼 타입 안의 같은 이름 타입이 먼저다. `enum B { enum Failure … }` 안의 `throw Failure.own`은
         # 맨 위의 Failure가 아니라 B.Failure의 멤버다 (sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
         if owner and scopes:
@@ -253,7 +254,10 @@ def _receiving_clause(code, a, c, val, at=None, full=False):
         # (chat-ios #1891, uikit-ios #1535 Damon 리뷰).
         if v and cl.strip() and all(re.fullmatch(r"[\w.]+\.[a-z_]\w*", p) or
                                     re.fullmatch(r"[\w.]+\.[A-Z]\w*", p) and _case_ref(joined, p, strict=True) for p in pats):
-            hit = [n for n, p in enumerate(pats) if p == v.group(1) or p.endswith("." + v.group(1)) or v.group(1).endswith("." + p)]
+            # case의 소유 타입도 전체 경로로 비교한다. 맨 위 `Failure.a`와 `A.Failure.a`는 다른 case다
+            # (uikit-ios #1535, desk-ios #107 Damon 리뷰).
+            vo, vc = v.group(1).rsplit(".", 1)
+            hit = [n for n, p in enumerate(pats) if p.rsplit(".", 1)[1] == vc and _same_type(joined, p.rsplit(".", 1)[0], vo)]
             if hit and not all(cond[n] for n in hit):
                 return (maybe | {idx}, True) if full else maybe | {idx}
             if hit:
@@ -369,7 +373,7 @@ def _scopes_at(joined, pos):
     return [path for path, _ in reversed(stack)]
 
 
-def _real_type(joined, name, path):
+def _real_type(joined, name, path, pos=None):
     """타입 path 안에 적힌 타입 이름 name을 실제 타입으로. `Self`는 path, `typealias Alias = Failure`의 Alias는 Failure다.
     path 안에서 쓴 짧은 이름은 path를 감싼 타입부터 찾는다. `enum B { enum Failure { static let own = Failure.b } }`의
     `Failure`는 맨 위의 Failure가 아니라 B.Failure다 (ai-agent-ios #1077 Damon 리뷰)."""
@@ -380,7 +384,7 @@ def _real_type(joined, name, path):
         # typealias도 path에서 보이는 것만 쓴다. `enum B { typealias Alias = Other }`의 Alias는 B 안에서만 Other이고, 맨 위의
         # `typealias Alias = Failure`가 B 안의 Alias를 가리지 않는다. 다른 타입 안의 `typealias Failure = Other`도 맨 위의
         # Failure를 바꾸지 않는다 (auth-ios #234, sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
-        alias = _alias(joined, head, path)
+        alias = _alias(joined, head, path, pos)
         scope = path
         if alias:
             head, scope = alias
@@ -393,12 +397,39 @@ def _real_type(joined, name, path):
     return head + ("." + tail if tail else "")
 
 
-def _alias(joined, name, path):
+def _alias(joined, name, path, pos=None):
     """path 안에서 보이는 `typealias name = 대상`의 (대상, 선언한 타입의 경로). path를 감싼 타입의 본문부터 바깥으로 찾고, 타입
     밖에 둔 것은 마지막에 본다. 다른 타입 안에 둔 typealias는 보이지 않는다. 없으면 None."""
     if not re.search(r"\btypealias\s+" + re.escape(name) + r"\b", joined):
         return None
     pat = re.compile(r"\btypealias\s+" + re.escape(name) + r"\s*=\s*([\w.]+)")
+    # 쓴 자리(pos)를 감싼 함수나 블록 안의 typealias가 먼저다. 메서드 안 `typealias Alias = Failure`는 타입 본문에도, 타입 밖에도
+    # 없어서 보이지 않았다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078 Codex, Damon 리뷰).
+    if pos is not None:
+        best = None
+        for m in pat.finditer(joined):
+            if m.start() >= pos:
+                break
+            o, d = None, 0
+            for q in range(m.start() - 1, -1, -1):
+                d += {"}": 1, "{": -1}.get(joined[q], 0)
+                if d < 0:
+                    o = q
+                    break
+            if o is None or re.search(r"\b(?:enum|struct|class|actor|extension)\s+[\w.]+[^{;}]*$",
+                                      joined[joined.rfind("\n", 0, o) + 1:o]):
+                continue
+            e, d = o, 0
+            while e < len(joined):
+                d += {"{": 1, "}": -1}.get(joined[e], 0)
+                if d == 0:
+                    break
+                e += 1
+            if pos <= e:
+                best = m
+        if best:
+            sc = _scopes_at(joined, best.start())
+            return best.group(1), sc[0] if sc else ""
     parts = path.split(".") if path else []
     types = _type_paths(joined)
     for n in range(len(parts), 0, -1):

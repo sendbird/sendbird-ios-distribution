@@ -317,12 +317,14 @@ def _check_undequeued_cell(path, text, lines, code):
 # COUNT-09: reloadRows나 reloadItems를 부르기 전에 화면 개수와 데이터 개수를 비교하지 않음
 def _check_partial_reload(path, text, lines, code):
     for i, l in enumerate(code):
-        m = re.search(r"((?:[\w.]|\(\))*)\.(reloadRows|reloadItems|insertRows|deleteRows|insertItems|deleteItems|moveRow|moveItem)\s*\(\s*at\s*:", l)
-        if not m:
-            continue
         # `FileManager.default.moveItem(at:to:)`과 캐시의 `diskCache.moveItem(at:key:)`은 파일을 옮긴다. 화면 갱신이 아니다
-        # (ai-agent-ios #1078 Codex 리뷰).
-        if m.group(2) == "moveItem" and re.search(r"(?i)file\w*manager|disk\w*cache", m.group(1)):
+        # (ai-agent-ios #1078 Codex 리뷰). 파일 이동인지는 받는 객체의 마지막 이름으로만 본다. `profileManager.collectionView`나
+        # `fileManagerView.collectionView`는 화면이고, 같은 줄에 파일 이동과 화면 이동이 함께 있으면 화면 이동을 본다
+        # (auth-ios #234, ai-agent-ios #1077, #1078 Damon 리뷰).
+        m = next((x for x in re.finditer(r"((?:[\w.]|\(\))*)\.(reloadRows|reloadItems|insertRows|deleteRows|insertItems|deleteItems|moveRow|moveItem)\s*\(\s*at\s*:", l)
+                  if not (x.group(2) == "moveItem"
+                          and re.search(r"(?:^|\.)(?:FileManager\.default|FileManager\(\)|fileManager|diskCache)$", x.group(1)))), None)
+        if not m:
             continue
         start = _func_start(code, i)
         ctx = "\n".join(code[start:i + 1])

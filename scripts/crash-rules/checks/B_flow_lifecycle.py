@@ -302,17 +302,55 @@ def _enum_cases(code, name):
     return out
 
 
-def _is_value_of(code, thrown, name):
+def _visible_aliases(joined, pos):
+    """pos에서 보이는 typealias의 {이름: 대상}. pos가 None이면 파일의 typealias를 모두 낸다."""
+    out = {}
+    for al in re.finditer(r"\btypealias\s+(\w+)\s*=\s*([\w.]+)", joined):
+        o, d = None, 0
+        for q in range(al.start() - 1, -1, -1):
+            d += {"}": 1, "{": -1}.get(joined[q], 0)
+            if d < 0:
+                o = q
+                break
+        size = len(joined) + 1
+        if o is not None and pos is not None:
+            blocks = [o]
+            head = re.search(r"\b(?:enum|struct|class|actor|extension)\s+([\w.]+)[^{;}]*$", joined[joined.rfind("\n", 0, o) + 1:o])
+            if head:
+                blocks += [x.end() - 1 for x in re.finditer(r"\b(?:enum|struct|class|actor|extension)\s+(?:[\w.]+\.)?"
+                                                            + re.escape(head.group(1).split(".")[-1]) + r"\b[^{;]*\{", joined)]
+            spans = []
+            for b in blocks:
+                e, d = b, 0
+                while e < len(joined):
+                    d += {"{": 1, "}": -1}.get(joined[e], 0)
+                    if d == 0:
+                        break
+                    e += 1
+                spans.append((b, e))
+            inside = [e - b for b, e in spans if b < pos <= e]
+            if not inside:
+                continue
+            size = min(inside)
+        if al.group(1) not in out or size < out[al.group(1)][1]:
+            out[al.group(1)] = (al.group(2), size)
+    return {k: v[0] for k, v in out.items()}
+
+
+def _is_value_of(code, thrown, name, pos=None):
     """thrown이 name 타입의 값인지. `name(…)`으로 만들었거나 같은 파일의 `enum name`에 선언한 case(`name.a`, `name.a(…)`)일 때만
     그렇다고 본다. `name.Nested()`는 안쪽의 다른 타입이고 `name.wrapped`는 다른 오류를 담은 static 멤버일 수 있다
     (chat-ios #1891, auth-ios #234 Damon 리뷰)."""
     # 같은 파일의 `typealias Alias = Failure`는 가리키는 타입으로 바꿔 본다. `throw Alias.a`와 `throw Failure.a`를
     # `catch is Alias`가 받는다 (sendbird-ios-distribution #151 Damon 리뷰).
-    for al in re.finditer(r"\btypealias\s+(\w+)\s*=\s*([\w.]+)", "\n".join(code)):
-        if name == al.group(1):
-            name = al.group(2)
-        if re.match(re.escape(al.group(1)) + r"\b", thrown):
-            thrown = al.group(2) + thrown[len(al.group(1)):]
+    # typealias는 쓴 자리(pos)에서 보이는 것만 쓴다. 다른 타입 안의 `typealias Other = Failure`는 맨 위의 `catch is Other`를 바꾸지
+    # 않는다. 타입 본문에 둔 typealias는 그 타입의 extension에서도 보이고, 둘 이상 보이면 가장 안쪽 것을 쓴다
+    # (ai-agent-ios #1077, desk-ios #107 Damon 리뷰).
+    for al, target in _visible_aliases("\n".join(code), pos).items():
+        if name == al:
+            name = target
+        if re.match(re.escape(al) + r"\b", thrown):
+            thrown = target + thrown[len(al):]
     if re.fullmatch(re.escape(name) + r"\s*\(.*\)", thrown, re.S):
         return True
     m = re.fullmatch(re.escape(name) + r"\.(\w+)(?:\(.*\))?", thrown, re.S)
@@ -433,8 +471,10 @@ def _own_statics(block, name, path=None):
             out.add(a)
         elif all(k for k in ks):
             refs[a] = [k for k in ks if k is not True]
-    for x in re.finditer(r"\bstatic\s+func\s+(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?:throws\s*)?->\s*(?:\w+\.)*" + t + r"\b(?![.\w])(?!\s*[?!])",
-                         block):
+    # 반환 타입도 선언 타입처럼 path의 바깥 이름만 앞에 붙일 수 있다. A.Failure 안의 `static func other() -> B.Failure`는 다른
+    # 타입의 값을 돌려준다 (ai-agent-ios #1077 Damon 리뷰).
+    for x in re.finditer(r"\bstatic\s+func\s+(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?:throws\s*)?->\s*"
+                         + (r"(?<![\w.])" + ti if path else r"(?:\w+\.)*" + t) + r"\b(?![.\w])(?!\s*[?!])", block):
         out.add(x.group(1))
     # `static let forwarded = Failure.foreign`처럼 같은 타입의 다른 멤버를 가리키면 그 멤버가 담은 값이다. 가리키는 멤버가 이 블록의
     # static이면 그 static이 name 타입의 값일 때만 고른다. `foreign: Error = Other.a`를 가리키면 다른 오류다. 이 블록에 없는
@@ -589,7 +629,7 @@ def _catches_all(code, o, thrown=None):
         if thrown and "where" not in re.findall(r"\w+", pattern):
             for p in (x.strip() for x in pattern.split(",")):
                 t = re.fullmatch(r"is\s+([\w.]+)", p)
-                if p == thrown or (t and _is_value_of(code, thrown, t.group(1))):
+                if p == thrown or (t and _is_value_of(code, thrown, t.group(1), sum(len(x) + 1 for x in code[:line]) + off)):
                     return True
         c = _close_of(code, br[0], br[1], len(code) - 1)
     return False
