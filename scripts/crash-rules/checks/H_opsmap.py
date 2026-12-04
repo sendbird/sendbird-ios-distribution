@@ -65,6 +65,22 @@ def _cond_bindings(text, name):
     return sorted(out)
 
 
+def _local_live(text, name, at):
+    """text 안의 지역 선언 `let name`, `var name` 가운데 at 자리에서 아직 유효한 것이 있는지. 선언을 감싼 블록이 at 전에 끝났으면
+    그 이름은 블록 밖에서 다시 바깥의 이름이다. 안쪽 if나 do에서 끝난 `guard let db = handle` 뒤의 `sqlite3_close(db)`는 저장
+    프로퍼티 db를 닫는다 (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰)."""
+    for d in re.finditer(r"\b(?:let|var)\s+" + re.escape(name) + r"\b", text):
+        o, depth = None, 0
+        for q in range(d.start() - 1, -1, -1):
+            depth += {"}": 1, "{": -1}.get(text[q], 0)
+            if depth < 0:
+                o = q
+                break
+        if o is None or d.start() < at <= _block_end(text, o):
+            return True
+    return False
+
+
 CLOSE_RE = re.compile(r"\bsqlite3_close(?:_v2)?\s*\(\s*(?:self\.)?(\w+)\s*\)")
 
 
@@ -117,7 +133,7 @@ def _db_close_keeps_pointer(path, text, lines, code):
             prop = arg
         elif bind:
             prop = bind[1]
-        elif re.search(r"\b(?:let|var)\s+" + re.escape(arg) + r"\b", own):
+        elif _local_live(own, arg, sum(len(x) + 1 for x in own.split("\n")[:i - f[0]]) + m.start()):
             continue                     # 함수 안에서 만든 지역 포인터 (열기 실패 경로)
         elif stored:
             prop = arg

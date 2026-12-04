@@ -323,7 +323,19 @@ def _is_value_of(code, thrown, name):
     # desk-ios #107 Damon 리뷰).
     joined = "\n".join(code)
     short, member = name.split(".")[-1], m.group(1)
-    if not re.search(r"\b(?:enum|struct|class|actor|typealias)\s+" + re.escape(short) + r"\b", joined):
+    here = re.search(r"\b(?:enum|struct|class|actor|typealias)\s+" + re.escape(short) + r"\b", joined)
+    # 이 파일의 선언도 전체 경로로 고른다. `A.Failure`와 `B.Failure`를 한 파일에 두어도 A의 멤버는 A의 선언과 extension에서만
+    # 찾는다 (chat-ios #1891, uikit-ios #1535 Damon 리뷰). 경로가 맞는 선언이 이 파일에 없으면 아래에서 repo를 찾는다.
+    fents = _file_entries(joined, short) if here else []
+    if fents and "." in name:
+        fents = [e for e in fents if e[0] == name] or [e for e in fents if e[0].endswith("." + name)]
+    if fents:
+        groups = {}
+        for e in fents:
+            groups.setdefault(e[0], []).append(e)
+        return any(member in set().union(*(e[2] for e in es)) or member in _own_statics("\n".join(e[5] for e in es), short)
+                   for es in groups.values())
+    if not here or "." in name:
         # repo의 다른 파일에서 그 타입을 찾으면 그 선언을 따른다. 거기서 static 멤버로 선언했으면 case가 아니고, case로 선언한
         # 것만 그 타입의 값이다 (sendbird/ios-toolbox #26, ai-agent-ios #1077, #1078 Kai 리뷰). static 멤버라도 그 타입의 값을
         # 담으면(`static let example = name()`) 그 타입의 값이다 (ai-agent-ios #1077 Codex 리뷰). repo에 선언이 없으면(다른
@@ -376,9 +388,11 @@ def _own_statics(block, name):
         elif re.match(t + r"\s*\(", init):
             out.add(x.group(1))
         else:
-            ref = re.match(t + r"\s*\.\s*([a-z_]\w*)\b(?!\s*\.\s*[A-Z])", init)
+            # `case Stopped`처럼 대문자로 시작하는 case도 괄호 없이 가리키면 값이다. `name.Nested()`처럼 부르거나 `.`으로 더 들어가면
+            # 안쪽 타입이다 (sendbird-ios-distribution #151 Damon 리뷰).
+            ref = re.match(t + r"\s*\.\s*(?:([a-z_]\w*)\b(?!\s*\.\s*[A-Z])|([A-Z]\w*)\b(?!\s*[.(]))", init)
             if ref:
-                refs[x.group(1)] = ref.group(1)
+                refs[x.group(1)] = ref.group(1) or ref.group(2)
     for x in re.finditer(r"\bstatic\s+func\s+(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?:throws\s*)?->\s*(?:\w+\.)*" + t + r"\b(?![.\w])(?!\s*[?!])",
                          block):
         out.add(x.group(1))
@@ -450,32 +464,36 @@ def _type_entries(name):
     if (root, name) not in _TYPE_MEMBERS:
         out = []
         for text in _repo_swift(root):
-            if name not in text:
-                continue
-            code = re.sub(r"//[^\n]*|/\*.*?\*/", lambda x: re.sub(r"[^\n]", " ", x.group(0)), text, flags=re.S).split("\n")
-            joined = "\n".join(code)
-            heads = []
-            for x in _TYPE_HEAD.finditer(joined):
-                depth, p = 1, x.end()
-                while p < len(joined) and depth:
-                    depth += joined[p] == "{"
-                    depth -= joined[p] == "}"
-                    p += 1
-                heads.append((x.start(), x.end(), p, x.group(1), x.group(2)))
-            for start, body, end, kind, written in heads:
-                if written.split(".")[-1] != name:
-                    continue
-                outer = [h[4] for h in heads if h[1] <= start and end <= h[2]]
-                block = joined[body:end - 1]
-                flat = _flat(block)
-                cases = set()
-                if kind == "enum":
-                    for c in re.finditer(r"\bcase\s+([^\n;]+)", flat):
-                        cases |= {y.group(1) for y in re.finditer(r"(?:^|,)\s*(\w+)", re.sub(r"\([^()]*\)|=[^,]*", "", c.group(1)))}
-                out.append((".".join(outer + [written]), kind != "extension", cases,
-                            set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", flat)), _own_statics(flat, name), flat))
+            if name in text:
+                out += _file_entries(text, name)
         _TYPE_MEMBERS[(root, name)] = out
     return _TYPE_MEMBERS[(root, name)]
+
+
+def _file_entries(text, name):
+    """Swift 파일 하나의 text에서 짧은 이름이 name인 타입의 선언과 extension 블록마다 _type_entries와 같은 모양의 항목."""
+    code = re.sub(r"//[^\n]*|/\*.*?\*/", lambda x: re.sub(r"[^\n]", " ", x.group(0)), text, flags=re.S).split("\n")
+    joined = "\n".join(code)
+    heads, out = [], []
+    for x in _TYPE_HEAD.finditer(joined):
+        depth, p = 1, x.end()
+        while p < len(joined) and depth:
+            depth += joined[p] == "{"
+            depth -= joined[p] == "}"
+            p += 1
+        heads.append((x.start(), x.end(), p, x.group(1), x.group(2)))
+    for start, body, end, kind, written in heads:
+        if written.split(".")[-1] != name:
+            continue
+        outer = [h[4] for h in heads if h[1] <= start and end <= h[2]]
+        flat = _flat(joined[body:end - 1])
+        cases = set()
+        if kind == "enum":
+            for c in re.finditer(r"\bcase\s+([^\n;]+)", flat):
+                cases |= {y.group(1) for y in re.finditer(r"(?:^|,)\s*(\w+)", re.sub(r"\([^()]*\)|=[^,]*", "", c.group(1)))}
+        out.append((".".join(outer + [written]), kind != "extension", cases,
+                    set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", flat)), _own_statics(flat, name), flat))
+    return out
 
 
 def _flat(block):

@@ -201,7 +201,9 @@ def _do_receives(code, a, c, val):
                 cur = ""
             else:
                 cur += ch
-        pats = [re.sub(r"\(.*\)$", "", p.strip(), flags=re.S) for p in pats + [cur]]
+        # 패턴마다 붙는 where 조건은 받는 범위를 좁히기만 한다. `catch Failure.b where enabled`는 조건과 관계없이 Failure.b가 아닌
+        # 값을 받지 않으므로 조건을 떼고 case를 비교한다 (desk-ios #107 Damon 리뷰).
+        pats = [re.sub(r"\(.*\)$", "", re.sub(r"\s+where\b.*$", "", p.strip(), flags=re.S), flags=re.S) for p in pats + [cur]]
         if v and cl.strip() and all(re.fullmatch(r"[\w.]+\.[a-z_]\w*", p) for p in pats):
             if any(p == v.group(1) or p.endswith("." + v.group(1)) or v.group(1).endswith("." + p) for p in pats):
                 return True
@@ -272,6 +274,28 @@ def _block_close(code, a, col):
     return len(code), 0
 
 
+def _capture_list(hdr):
+    """클로저 머리 hdr 맨 앞의 캡처 목록 `[…]`을 깊이 0의 쉼표로 나눈 항목들과, 목록 뒤의 글자. 괄호와 대괄호의 깊이를 세므로
+    `[x = others[0], alias = other]`처럼 항목 안에 대괄호가 있어도 목록의 끝을 찾는다 (uikit-ios #1535 Damon 리뷰).
+    캡처 목록이 없으면 ([], hdr), 목록이 닫히지 않았으면 None."""
+    m = re.match(r"\s*\[", hdr)
+    if not m:
+        return [], hdr
+    items, cur, depth = [], "", 0
+    for p in range(m.end(), len(hdr)):
+        ch = hdr[p]
+        if ch == "]" and depth == 0:
+            return items + [cur], hdr[p + 1:]
+        depth += ch in "(["
+        depth -= ch in ")]"
+        if ch == "," and depth == 0:
+            items.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return None
+
+
 def _rebinds(code, a, j, k, name, target=None):
     """a줄에 선언한 바깥 이름을 j줄 k열을 감싼 블록이 다시 묶는지. 클로저 매개변수(`{ alias in`), 캡처 목록의
     `[alias = other]`, 안쪽 함수의 매개변수, `for alias in`은 다른 객체를 묶는다
@@ -296,17 +320,18 @@ def _rebinds(code, a, j, k, name, target=None):
                 while x + 1 < len(code) and (
                         not hdr.strip() or hdr.count("[") > hdr.count("]") or hdr.count("(") > hdr.count(")") or
                         (re.match(r"\s*in\b", code[x + 1]) and not re.search(r"\bin\b", hdr) and
-                         re.fullmatch(r"\s*(?:\[[^\]]*\])?[\w\s,:?!.()\[\]<>]*", hdr))):
+                         _capture_list(hdr) is not None and re.fullmatch(r"[\w\s,:?!.()\[\]<>]*", _capture_list(hdr)[1]))):
                     x += 1
                     hdr += " " + code[x]
-                cl = re.match(r"\s*(\[[^\]]*\])?\s*(\(?[\w\s,:?!.\[\]<>]*\)?)\s*(?:async\s*)?(?:throws\s*)?(?:->\s*[\w?.]+\s*)?\bin\b",
-                              hdr)
-                cap = re.search(r"\b" + n + r"\s*=\s*([^,\]]*)", (cl.group(1) or "") if cl else "")
+                caps = _capture_list(hdr)
+                cl = caps and re.match(r"\s*(\(?[\w\s,:?!.\[\]<>]*\)?)\s*(?:async\s*)?(?:throws\s*)?(?:->\s*[\w?.]+\s*)?\bin\b",
+                                       caps[1])
+                cap = next((mm for mm in (re.search(r"\b" + n + r"\s*=\s*(.*)", it, re.S) for it in (caps[0] if cl else [])) if mm), None)
                 # `[alias = self.alias]`는 지역 alias가 가린 같은 이름의 프로퍼티를 묶는다. 다른 객체다
                 # (sendbird-ios-distribution #151 Damon 리뷰).
                 v = cap.group(1).strip() if cap else ""
                 if cl and ((cap and (v == "self." + name or re.sub(r"^self\.", "", v) not in same)) or
-                           re.search(r"\b" + n + r"\b", cl.group(2))):
+                           re.search(r"\b" + n + r"\b", cl.group(1))):
                     return True
                 head = _block_head(code, b, c)
                 f = re.match(r"\s*for\s+(?:case\s+)?(.*?)\s+in\b", head)

@@ -151,11 +151,14 @@ class Blocks:
         # 선언이 몇 줄이든 func, init 머리까지 올라간다 (auth-ios #234, ai-agent-ios #1077 Kai 리뷰와 같은 모양: 매개변수를
         # 한 줄에 하나씩 쓰면 15줄 창 밖의 첫 매개변수를 놓쳤다). 괄호 짝을 세며 올라가므로 매개변수의 기본값 클로저
         # (`completion: () -> Void = {}`)의 중괄호에서 멈추지 않는다. 짝이 맞지 않는 `{`나 `}`에 닿으면 앞 블록이다
-        # (ai-agent-ios #1077 Damon 리뷰).
+        # (ai-agent-ios #1077 Damon 리뷰). 괄호 밖에서 `}`를 만나면 앞 멤버의 본문이 끝난 자리다. `deinit`, `subscript`, 계산
+        # 프로퍼티처럼 func, init 머리가 없는 멤버에서 앞 함수의 매개변수까지 올라가지 않는다 (chat-ios #1891 Damon 리뷰).
         depth, p, sp = 0, fo, self.offsets[fl]
         while p > 0:
             p -= 1
             ch = self.joined[p]
+            if ch == "}" and not depth:
+                break
             if ch in ")]}":
                 depth += 1
             elif ch in "([{":
