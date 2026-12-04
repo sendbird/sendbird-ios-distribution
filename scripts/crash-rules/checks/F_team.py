@@ -103,46 +103,112 @@ def _receiver(line, at):
     return r[5:] if r.startswith("self.") else r
 
 
+def _same_string(r, aliases):
+    """수신 객체 이름을 같은 문자열 이름으로 맞춘다. `text.mutableString`은 text와 같은 저장소이고, `let alias = text`의 alias는
+    text와 같은 객체다 (chat-ios #1891, ai-agent-ios #1077 Damon 리뷰)."""
+    r = re.sub(r"\.mutableString$", "", r)
+    for _ in range(5):
+        if r not in aliases:
+            break
+        r = aliases[r]
+    return r
+
+
+# 치환 줄을 감싼 블록이 이 머리로 시작하면, 블록이 끝난 뒤에도 같은 변수의 치환 전 범위다.
+_PASS_HEAD = re.compile(r"^\s*(?:\}\s*)?(?:else\b|if\b|do\b|while\b|repeat\b|switch\b|catch\b|for\b)")
+
+
+def _block_head(code, a, c):
+    """a줄 c열의 `{`로 여는 블록의 머리. `{`만 있는 줄이면 윗줄을, `if a,`처럼 이어지는 조건이면 윗줄까지 붙인다."""
+    h, k = code[a][:c], a
+    while k > 0 and a - k < 4 and (not h.strip() or (
+            not _PASS_HEAD.match(h) and re.search(r"(?:,|&&|\|\||\()\s*$", code[k - 1]))):
+        k -= 1
+        h = code[k] + " " + h
+    return h
+
+
+def _passable_blocks(code, i, col, name):
+    """i줄 col열을 감싼 블록 중, 안쪽부터 끝나도 계속 볼 수 있는 블록의 수. 함수와 클로저, guard의 else, defer, 그리고 같은
+    이름을 새로 묶는 `for name in`과 `if let name`은 끝나면 그만 본다."""
+    bal, n = 0, 0
+    for a in range(i, max(-1, i - 300), -1):
+        s = code[a][:col] if a == i else code[a]
+        for c in range(len(s) - 1, -1, -1):
+            if s[c] == "}":
+                bal += 1
+            elif s[c] == "{":
+                if bal:
+                    bal -= 1
+                    continue
+                head = _block_head(code, a, c)
+                if not _PASS_HEAD.match(head):
+                    return n
+                f = re.match(r"\s*for\s+(?:case\s+)?(.*?)\s+in\b", head)
+                if (f and re.search(r"\b" + name + r"\b", f.group(1))) or re.search(
+                        r"\b(?:let|var)\s+" + name + r"\b", head):
+                    return n
+                n += 1
+    return n
+
+
 def _replace_then_old_range(path, text, lines, code):
     # replaceCharacters(in: m.range, ...) 뒤에 같은 문자열에 같은 m.range로 속성을 붙이면, 치환으로 짧아진 문자열의 범위를 넘는다.
-    # 치환한 줄이 있는 블록이 끝나거나 12줄이 지나면 그만 본다.
+    # 치환한 뒤 12줄까지 본다. 치환한 줄을 감싼 if, do 같은 블록이 끝나도 계속 보고, 함수나 클로저가 끝나면 그만 본다
+    # (chat-ios #1891, ai-agent-ios #1077, #1078 Damon 리뷰).
+    brace = re.compile(r"[{}]")
+    alias = re.compile(r"\b(?:let|var)\s+(\w+)\s*(?::[^=]+)?=\s*(?:self\.)?(\w+)\s*$")
     for i, l in enumerate(code):
         m = re.search(r"\breplaceCharacters\(\s*in:\s*(\w+)\.range\b", l)
         if not m: continue
-        name, recv = re.escape(m.group(1)), _receiver(l, m.start())
+        aliases = {}
+        for a in range(max(0, i - 40), min(i + 13, len(code))):
+            x = alias.search(code[a])
+            if x and x.group(1) != x.group(2):
+                aliases[x.group(1)] = x.group(2)
+        name, recv = re.escape(m.group(1)), _same_string(_receiver(l, m.start()), aliases)
+        allowed = _passable_blocks(code, i, m.start(), name)
         bind = re.compile(r"(?:\b(?:let|var)\s+|(?<![\w.])(?=\w+\s*=[^=]))" + name + r"\b\s*(?::[^=]*)?=(?!=)")
         use = re.compile(r"\.(addAttribute|addAttributes|setAttributes)\(.*range:\s*" + name + r"\.range\b")
-        depth, fresh = 0, None  # fresh: 다시 찾은 범위가 유효한 가장 얕은 깊이
-        for j in range(i + 1, min(i + 13, len(code))):
-            line, pos, out = code[j], 0, False
-            for k in sorted([x.start() for x in bind.finditer(line)] + [x.start() for x in use.finditer(line)]
-                            + [x.start() for x in re.finditer(r"[{}]", line)]):
-                d = depth + line[pos:k].count("{") - line[pos:k].count("}")
-                depth, pos = d, k
-                if line[k] in "{}":
-                    continue  # 괄호 자신은 다음 자리에서 센다
-                if fresh is not None and depth < fresh:
-                    fresh = None
-                if depth < 0:
-                    out = True
-                    break
-                if bind.match(line, k):
+        # fresh: 다시 찾은 범위가 유효한 가장 얕은 깊이. alt: 치환한 분기가 끝나고 이어지는 else, catch 분기의 깊이
+        depth, floor, fresh, alt, out = 0, 0, None, None, False
+        for j in range(i, min(i + 13, len(code))):
+            line, start = code[j], (m.end() if j == i else 0)
+            toks = sorted([(x.start(), "b") for x in bind.finditer(line, start)]
+                          + [(x.start(), "u") for x in use.finditer(line, start)]
+                          + [(x.start(), x.group()) for x in brace.finditer(line, start)])
+            for k, t in toks:
+                if t == "{":
+                    if alt is not None and depth == alt and not re.search(r"\b(?:else|catch)\b[^{}]*$", line[:k]):
+                        alt = None
+                    depth += 1
+                    continue
+                if t == "}":
+                    depth -= 1
+                    if fresh is not None and depth < fresh:
+                        fresh = None
+                    if depth < -allowed:
+                        out = True
+                        break
+                    if depth < floor:
+                        # 치환한 블록을 벗어났다. 바로 else나 catch가 이어지면 그 분기는 치환하지 않은 경로다.
+                        floor = depth
+                        alt = depth if re.match(r"\s*(?:else|catch)\b", line[k + 1:]) else None
+                    continue
+                if t == "b":
                     # 같은 이름을 다시 바인딩하거나 대입하면 그 자리의 블록 안에서는 지금 문자열에서 다시 찾은 범위다.
-                    # `if let`과 `while let`은 이어지는 블록 안에서만 유효하다 (ai-agent-ios #1077 Codex, Damon 리뷰,
-                    # chat-ios #1891, ai-agent-ios #1078 Damon 리뷰).
-                    scoped = re.search(r"\b(?:if|while)\s+(?:case\s+)?$", line[:k])
+                    # `if let`, `while let`, 그리고 `if refresh, let match`처럼 쉼표 뒤의 바인딩은 이어지는 블록 안에서만
+                    # 유효하다 (ai-agent-ios #1077 Codex, Damon 리뷰, chat-ios #1891, ai-agent-ios #1078 Damon 리뷰).
+                    scoped = re.search(r"\b(?:if|while)\s+(?:[^{};]*,\s*)?(?:case\s+)?$", line[:k]) or (
+                        not line[:k].strip() and j > 0 and re.search(r"\b(?:if|while)\b[^{};]*,\s*$", code[j - 1]))
                     level = depth + 1 if scoped else depth
                     fresh = level if fresh is None else min(fresh, level)
                     continue
                 # 치환한 문자열과 속성을 붙이는 문자열이 다르면 범위가 그대로다 (ai-agent-ios #1077 Codex 리뷰).
-                if fresh is None and _receiver(line, k + 1) == recv:
+                if fresh is None and (alt is None or depth <= alt) and \
+                        _same_string(_receiver(line, k + 1), aliases) == recv:
                     yield j + 1, "치환 전 match.range로 속성을 붙임. 치환 뒤 문자열이 짧아지면 NSRangeException"
             if out:
-                break
-            depth += line[pos:].count("{") - line[pos:].count("}")
-            if fresh is not None and depth < fresh:
-                fresh = None
-            if depth < 0:
                 break
 
 
@@ -163,14 +229,17 @@ def _constraint_in_layout(path, text, lines, code):
 # Double(UInt.max), Double(UInt64.max)는 2^64다. 상한이 바꾸는 정수 범위를 넘는지는 정수 종류마다 다르다
 # (chat-ios #1891, uikit-ios #1535, ai-agent-ios #1077, #1078 Damon 리뷰).
 #   - Int, Int64: 2^63 상한은 `.nextDown`으로 한 칸 내리거나, 마지막에 2 이상의 수로 나누거나 1보다 작은 수를 곱하면 범위 안이다.
-#     2^64 상한은 `.nextDown`, `/ 2`, `* 0.5`를 거쳐도 2^63 이상이라 건다.
+#     2^64 상한은 3 이상의 수로 나누거나 0.5보다 작은 수를 곱해야 2^63보다 작다. `.nextDown`, `/ 2`, `* 0.5`는 2^63 이상이라 건다
+#     (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078 Damon 리뷰). 나누는 수는 자릿수와 상관없이 읽는다.
 #   - UInt, UInt64: 2^63 상한은 범위 안이다. 2^64 상한은 Int, Int64의 2^63 상한처럼 판단한다 (ai-agent-ios #1078 Codex 리뷰).
 #   - Int32 이하: 64비트 상한은 줄여도 범위를 넘으므로 모두 건다.
 # 줄인 뒤 `/ 2 * 2`, `/ 2 - 1`처럼 다른 연산이 이어지면 줄인 것으로 보지 않는다. `- 1`도 반올림돼 2^63이라 건다.
 _MAX_S = r"Double\([ \t]*Int(?:64)?\.max[ \t]*\)"
 _MAX_U = r"Double\([ \t]*UInt(?:64)?\.max[ \t]*\)"
-_LOWERED = (r"(?![ \t]*\.nextDown\b)(?![ \t]*(?:/[ \t]*(?:[2-9]|[1-9][0-9])(?:\.[0-9]+)?|\*[ \t]*0?\.[0-9]+)"
+_LOWERED = (r"(?![ \t]*\.nextDown\b)(?![ \t]*(?:/[ \t]*(?:[2-9]|[1-9][0-9]+)(?:\.[0-9]+)?|\*[ \t]*0?\.[0-9]+)"
             r"[ \t\n]*[),])")
+# 2^64 상한을 Int, Int64로 바꿀 때 범위 안으로 줄인 것: 3 이상으로 나누거나 0.5보다 작은 수를 곱함
+_LOWERED_HALF = r"(?![ \t]*(?:/[ \t]*(?:[3-9]|[1-9][0-9]+)(?:\.[0-9]+)?|\*[ \t]*0?\.[0-4][0-9]*)[ \t\n]*[),])"
 # `Int(exactly:)`은 범위 밖이면 nil을 돌려줘 종료하지 않는다 (ai-agent-ios #1077, #1078 Codex 리뷰).
 _EXACT = r"(?![ \t\n]*exactly[ \t\n]*:)"
 _TO_SMALL = r"\b(?:Int|UInt)(?:8|16|32)\(" + _EXACT
@@ -214,7 +283,7 @@ RULES = [
     {"id": "NUM-02", "type": "input", "level": "error", "title": "Double(64비트 정수.max)를 상한으로 써서 다시 정수로 바꿈",
      "files": SDK, "skip_files": SKIP, "multiline": True,
      "regex": "|".join([_num02(_TO_SMALL, r"Double\([ \t]*U?Int(?:64)?\.max[ \t]*\)", "1"),
-                        _num02(_TO_S64, _MAX_S + _LOWERED, "2"), _num02(_TO_S64, _MAX_U, "3"),
+                        _num02(_TO_S64, _MAX_S + _LOWERED, "2"), _num02(_TO_S64, _MAX_U + _LOWERED_HALF, "3"),
                         _num02(_TO_U64, _MAX_U + _LOWERED, "4")])},
     # NUM-03: 초, 타임아웃, 남은 시간 값을 확인 없이 정수로 바꿈. NaN, 무한대, 범위 밖이면 종료
     {"id": "NUM-03", "type": "input", "level": "warning", "title": "시간 값(초, 타임아웃, 남은 시간)을 확인 없이 정수로 바꿈",

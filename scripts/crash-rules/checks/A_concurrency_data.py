@@ -51,11 +51,19 @@ class Blocks:
                 opened.append(k)
             elif ch == "}" and opened:
                 pairs.append((opened.pop(), k))
-        self.queues = []  # (이름, 감싼 블록의 여는 자리, 닫는 자리, concurrent인지)
+        # 타입과 extension 본문 범위 (이름의 마지막 부분, 여는 자리, 닫는 자리). extension 안에서 쓰는 큐는 extension이 늘리는
+        # 타입에 선언한 큐다 (auth-ios #234, ai-agent-ios #1077, #1078 Damon 리뷰).
+        close = dict(pairs)
+        self.type_spans = []
+        for m in re.finditer(r"\b(?:class|struct|enum|actor|extension)\s+(?!func\b|var\b|let\b)([\w.]+)[^{;]*\{", joined):
+            o = m.end() - 1
+            self.type_spans.append((m.group(1).split(".")[-1], o, close.get(o, len(joined))))
+        self.queues = []  # (이름, 감싼 블록의 여는 자리, 닫는 자리, concurrent인지, 선언한 타입)
         for m in re.finditer(r"\b(?:let|var)\s+(\w+)\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\(((?:[^()]|\([^()]*\))*)\)", joined):
             enc = [p for p in pairs if p[0] < m.start() < p[1]]
             o, c = max(enc) if enc else (-1, len(joined))
-            self.queues.append((m.group(1), o, c, bool(re.search(r"\battributes:\s*(?:\[[^\]]*)?\.concurrent\b", m.group(2)))))
+            self.queues.append((m.group(1), o, c, bool(re.search(r"\battributes:\s*(?:\[[^\]]*)?\.concurrent\b", m.group(2))),
+                                self._type_at(m.start())))
         # 같은 파일에서 `DispatchQueue(label:)`로 만든 큐 이름. `lockQ`처럼 이름에 queue가 없어도 그 큐의 async는
         # 같은 큐에서 돈다 (desk-ios #107 Damon 리뷰).
         self.queue_names = {q[0] for q in self.queues}
@@ -105,16 +113,27 @@ class Blocks:
             if line.strip():
                 prev = line
 
+    def _type_at(self, at):
+        """at 자리를 감싼 가장 안쪽 타입이나 extension의 이름(마지막 부분). 없으면 None."""
+        enc = [t for t in self.type_spans if t[1] < at < t[2]]
+        return max(enc, key=lambda t: t[1])[0] if enc else None
+
     def _concurrent_at(self, i, c):
         """i줄 c열에서 concurrent 큐인 이름들. 그 자리를 감싼 가장 안쪽 선언을 따른다. 감싼 선언이 없으면
-        (`extension`에서 쓰는 경우 등) 그 이름의 선언이 모두 concurrent일 때만 concurrent로 본다."""
+        (`extension`에서 쓰는 경우 등) 그 자리의 타입에 선언한 큐를 따른다. 그것도 없으면 그 이름의 선언이 모두 concurrent일 때만
+        concurrent로 본다."""
         at = self.offsets[i] + c
+        owner = self._type_at(at)
         out = set()
         for name in {q[0] for q in self.queues}:
             decls = [q for q in self.queues if q[0] == name]
             inner = [q for q in decls if q[1] < at < q[2]]
+            owned = [q for q in decls if owner is not None and q[4] == owner]
             if inner:
                 if max(inner, key=lambda q: q[1])[3]:
+                    out.add(name)
+            elif owned:
+                if all(q[3] for q in owned):
                     out.add(name)
             elif all(q[3] for q in decls):
                 out.add(name)

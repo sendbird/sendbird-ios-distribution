@@ -253,6 +253,7 @@ def _brace_head(code, j, k):
     - `{`만 있는 줄
     - 닫히지 않은 `)`가 남은 줄(`}) {`처럼 조건 안 클로저가 여러 줄)
     - 윗줄이 `&&`, `||`, `,`, `(`, `=`로 끝나거나 이 줄이 `&&`, `||`, `.`, `)`로 시작하는 여러 줄 조건
+    - 이 줄이 `where`로 시작하거나 윗줄이 `{` 없는 제어문 머리(`for x in xs`, `if`)인 경우 (chat-ios #1891 Damon 리뷰)
     앞 문장의 `{`나 `}`를 만나면 멈춘다."""
     head, n = code[j][:k], j
     while n > 0 and j - n < 20:
@@ -261,7 +262,8 @@ def _brace_head(code, j, k):
         if re.search(r"[{}]", flat) and not unclosed:
             break
         if not (unclosed or not flat.strip() or re.search(r"(&&|\|\||[,(=])\s*$", code[n - 1])
-                or re.match(r"\s*(&&|\|\||[.)])", flat)):
+                or re.match(r"\s*(&&|\|\||[.)]|where\b)", flat)
+                or re.match(r"\s*(?:\}\s*)?(?:else\s+)?(?:if|guard|while|for|switch)\b(?!\s*:)[^{}]*$", code[n - 1])):
             break
         n -= 1
         head = code[n] + "\n" + head
@@ -283,7 +285,7 @@ def _is_closure_brace(code, j, k):
 
 
 def _catches_all(code, o):
-    """o의 `{`로 여는 do 블록 뒤에 모든 오류를 받는 catch(`catch {`, `catch let error {`)가 있는지."""
+    """o의 `{`로 여는 do 블록 뒤에 모든 오류를 받는 catch(`catch {`, `catch let error {`, `catch _ {`)가 있는지."""
     c = _close_of(code, o[0], o[1], len(code) - 1)
     while c is not None:
         line, off = c[0], c[1] + 1
@@ -297,7 +299,8 @@ def _catches_all(code, o):
             return False
         pattern = "\n".join([code[line][off + m.end():]] + code[line + 1:br[0]] + [code[br[0]][:br[1]]]) \
             if br[0] > line else code[line][off + m.end():br[1]]
-        if re.fullmatch(r"\s*(?:(?:let|var)\s+\w+\s*)?", pattern):
+        # `catch _ {}`도 모든 오류를 받는다. `where`가 붙으면 조건이 거짓인 오류는 내보낸다 (auth-ios #234, ai-agent-ios #1078 Damon 리뷰).
+        if re.fullmatch(r"\s*(?:_|(?:let|var)\s+\w+)?\s*", pattern):
             return True
         c = _close_of(code, br[0], br[1], len(code) - 1)
     return False
@@ -314,9 +317,8 @@ def _exits_scope(code, j, k, scope, kw="return", label=None):
             return True
         if _is_closure_brace(code, *o):
             return False
-        head = code[o[0]][:o[1]]
-        if not head.strip() and o[0] > 0:
-            head = code[o[0] - 1]
+        # 제어문 머리가 여러 줄이면(`for x in xs` 다음 줄의 `where … {`) 머리 전체를 본다 (chat-ios #1891 Damon 리뷰)
+        head = _brace_head(code, *o)
         # 모든 오류를 받는 catch가 붙은 do 블록 안의 throw는 그 catch로 가서 블록을 빠져나가지 않는다
         # (ai-agent-ios #1077 Damon 리뷰). `catch Failure.a`, `catch let e where ok`만 있으면 다른 오류는 do 밖으로 나간다
         # (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
@@ -441,20 +443,19 @@ def _switch_all_enter(code, o, e, enter):
     return True
 
 
-def _throws_between(code, o, en, b):
-    """o의 `{`와 en 자리 사이에 이 블록 밖으로 던질 수 있는 `try`나 `throw`가 있는지. `lock.try()` 같은 메서드,
-    `tryCount` 같은 이름, `Result { try … }`처럼 사이의 클로저 안에서 던지는 것은 뺀다
+def _exits_between(code, o, en, b):
+    """o의 `{`와 en 자리 사이에 o 블록을 빠져나가는 return, throw, break, continue, 밖으로 던지는 try가 있는지.
+    있으면 그 블록의 en은 건너뛸 수 있다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
+    `lock.try()` 같은 메서드, `tryCount` 같은 이름, 사이의 클로저 안에서 끝나는 것, 안쪽 반복문만 끝내는 break는 뺀다
     (uikit-ios #1535, desk-ios #107, auth-ios #234 Damon 리뷰)."""
     for j in range(o[0], en[0] + 1):
         lo = o[1] + 1 if j == o[0] else 0
         hi = en[1] if j == en[0] else len(code[j])
-        for x in re.finditer(r"(?<![\w.])(?:try\b(?![?!])|throw\b)", code[j]):
+        for x in re.finditer(r"(?<![\w.])(return|throw|break|continue|try(?![?!]))\b([ \t]+\w+)?", code[j]):
             if not lo <= x.start() < hi:
                 continue
-            p = _open_before(code, j, x.start(), b)
-            while p is not None and p != o and not _is_closure_brace(code, *p):
-                p = _open_before(code, p[0], p[1], b)
-            if p == o:
+            label = x.group(2).strip() if x.group(1) in ("break", "continue") and x.group(2) else None
+            if _exits_scope(code, j, x.start(), o, x.group(1), label):
                 return True
     return False
 
@@ -462,9 +463,10 @@ def _throws_between(code, o, en, b):
 def _reaches(code, en, at, b, e):
     """en 자리의 enter가 at까지 이어지는지. en을 감싼 가장 안쪽 블록이 at보다 먼저 닫히면 조건이나 반복 안의 enter라
     at에서는 지나지 않았을 수 있다. 다음 블록은 조건 없이 도는 것으로 보고 바깥 블록으로 이어서 본다.
-    - do 블록과 `queue.sync { }`: 블록 안에서 enter 앞에 던지는 코드가 없을 때 (ai-agent-ios #1077 Codex 리뷰,
-      chat-ios #1891, uikit-ios #1535 Damon 리뷰)
-    - 마지막이 else인 if/else 사슬: 모든 분기가 바로 안에서 같은 group을 enter할 때 (auth-ios #234, uikit-ios #1535 Damon 리뷰)
+    - do 블록과 `queue.sync { }`: 블록 안에서 enter 앞에 블록을 빠져나가는 return, throw, break, continue, try가 없을 때
+      (ai-agent-ios #1077 Codex 리뷰, chat-ios #1891, uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰)
+    - 마지막이 else인 if/else 사슬: 모든 분기가 바로 안에서 같은 group을 enter하고, 그 앞에 분기를 빠져나가는 종료가 없을 때
+      (auth-ios #234, uikit-ios #1535 Damon 리뷰)
     - switch: 모든 case가 바로 안에서 같은 group을 enter할 때 (desk-ios #107 Damon 리뷰)"""
     g = re.match(r"([\w.]*\w)\.enter\(\)", code[en[0]][en[1]:]).group(1)
     enter = re.compile(r"(?<![\w.])(?:self\.)?" + re.escape(_qname(g)) + r"\.enter\(\)")
@@ -475,7 +477,7 @@ def _reaches(code, en, at, b, e):
         if not head.strip():
             head = code[o[0] - 1] if o[0] else ""
         if re.search(r"(?:^|[\s}])do\s*$", head) or re.search(r"\.sync\s*(?:\([^()]*\))?\s*$", head):
-            if _throws_between(code, o, en, b):
+            if _exits_between(code, o, en, b):
                 break
             o = _open_before(code, o[0], o[1], b)
             continue
@@ -484,8 +486,9 @@ def _reaches(code, en, at, b, e):
             o = _open_before(code, o[0], o[1], b)
             continue
         chain = _if_chain(code, o, b, e)
+        # 분기마다 enter 앞에 그 분기를 빠져나가는 종료가 없어야 한다 (auth-ios #234, uikit-ios #1535 Damon 리뷰)
         if chain and chain[2] and all(
-                any(_open_before(code, j, x.start(), b) == op
+                any(_open_before(code, j, x.start(), b) == op and not _exits_between(code, op, (j, x.start()), b)
                     for j in range(op[0], cl[0] + 1) for x in enter.finditer(code[j])
                     if op < (j, x.start()) < cl)
                 for op, cl in chain[1]):
