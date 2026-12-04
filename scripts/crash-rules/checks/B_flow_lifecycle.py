@@ -285,6 +285,33 @@ def _is_closure_brace(code, j, k):
     return rest.count("(") > rest.count(")")
 
 
+def _enum_cases(code, name):
+    """같은 파일의 `enum name`에 바로 선언한 case 이름들. enum이 없으면 빈 집합."""
+    joined = "\n".join(code)
+    out = set()
+    for m in re.finditer(r"\benum\s+" + re.escape(name.split(".")[-1]) + r"\b[^{]*\{", joined):
+        depth, k, body = 1, m.end(), []
+        while k < len(joined) and depth:
+            ch = joined[k]
+            depth += ch == "{"
+            depth -= ch == "}"
+            body.append(ch if depth == 1 else (" " if ch != "\n" else "\n"))
+            k += 1
+        for c in re.finditer(r"\bcase\s+([^\n;]+)", "".join(body)):
+            out |= {x.group(1) for x in re.finditer(r"(?:^|,)\s*(\w+)", re.sub(r"\([^()]*\)|=[^,]*", "", c.group(1)))}
+    return out
+
+
+def _is_value_of(code, thrown, name):
+    """thrown이 name 타입의 값인지. `name(…)`으로 만들었거나 같은 파일의 `enum name`에 선언한 case(`name.a`, `name.a(…)`)일 때만
+    그렇다고 본다. `name.Nested()`는 안쪽의 다른 타입이고 `name.wrapped`는 다른 오류를 담은 static 멤버일 수 있다
+    (chat-ios #1891, auth-ios #234 Damon 리뷰)."""
+    if re.fullmatch(re.escape(name) + r"\s*\(.*\)", thrown, re.S):
+        return True
+    m = re.fullmatch(re.escape(name) + r"\.(\w+)(?:\(.*\))?", thrown, re.S)
+    return bool(m) and m.group(1) in _enum_cases(code, name)
+
+
 def _catches_all(code, o, thrown=None):
     """o의 `{`로 여는 do 블록 뒤에 모든 오류를 받는 catch(`catch {`, `catch let error {`, `catch _ {`)가 있는지.
     thrown이 `E.a`처럼 던지는 값이면 그 값을 받는 catch(`catch E.a`, `catch E.a, E.b`, `catch is E`)도 받는 것으로 본다
@@ -308,7 +335,7 @@ def _catches_all(code, o, thrown=None):
         if thrown and "where" not in re.findall(r"\w+", pattern):
             for p in (x.strip() for x in pattern.split(",")):
                 t = re.fullmatch(r"is\s+([\w.]+)", p)
-                if p == thrown or (t and re.match(re.escape(t.group(1)) + r"\b(?:\.\w+|\s*\()", thrown)):
+                if p == thrown or (t and _is_value_of(code, thrown, t.group(1))):
                     return True
         c = _close_of(code, br[0], br[1], len(code) - 1)
     return False

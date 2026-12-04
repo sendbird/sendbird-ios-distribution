@@ -178,10 +178,12 @@ def _replace_then_old_range(path, text, lines, code):
         m = re.search(r"\breplaceCharacters\(\s*in:\s*(\w+)\.range\b", l)
         if not m: continue
         name = re.escape(m.group(1))
-        allowed, top = _passable_blocks(code, i, m.start(), name)
-        # 별칭은 치환한 함수 안에서, 그 이름을 쓰는 줄보다 앞에 선언한 것만 따른다. 뒤 함수의 같은 이름이나 뒤에 선언한 별칭이
-        # 앞의 이름을 바꾸지 않는다 (auth-ios #234 Damon 리뷰). 선언한 블록이 끝나면 그 별칭도 끝난다 (chat-ios #1891 Damon 리뷰).
-        decls = [(a, _block_end(code, a, x.end()), x.group(1), x.group(2)) for a in range(top, min(i + 13, len(code)))
+        allowed, _ = _passable_blocks(code, i, m.start(), name)
+        # 별칭은 그 이름을 쓰는 줄보다 앞에 선언했고, 선언한 블록이 아직 끝나지 않은 것만 따른다. 앞 함수의 같은 이름이나 뒤에 선언한
+        # 별칭이 앞의 이름을 바꾸지 않는다 (auth-ios #234 Damon 리뷰). 선언한 블록이 끝나면 그 별칭도 끝난다 (chat-ios #1891 Damon 리뷰).
+        # 치환한 자리를 감싼 클로저 밖에서 선언한 별칭도 클로저 안에서 같은 객체다 (uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
+        decls = [(a, _block_end(code, a, x.end()), x.group(1), x.group(2))
+                 for a in range(max(0, i - 300), min(i + 13, len(code)))
                  for x in [alias.search(code[a])] if x and x.group(1) != x.group(2)]
 
         def aliases_before(j):

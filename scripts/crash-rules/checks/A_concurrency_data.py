@@ -57,6 +57,7 @@ class Blocks:
         # 타입과 extension 본문 범위 (이름의 마지막 부분, 여는 자리, 닫는 자리). extension 안에서 쓰는 큐는 extension이 늘리는
         # 타입에 선언한 큐다 (auth-ios #234, ai-agent-ios #1077, #1078 Damon 리뷰).
         close = dict(pairs)
+        self.pairs = pairs
         self.type_spans = []
         # 같은 파일의 `class C: A`에서 C의 부모 A. C 안에서 부르는 큐가 C에 없으면 A에 선언한 큐다
         # (sendbird-ios-distribution #151 Damon 리뷰).
@@ -70,12 +71,13 @@ class Blocks:
             self.type_spans.append((name, o, close.get(o, len(joined))))
             if m.group(1) == "class" and m.group(3):
                 self.supers[name] = m.group(3)
-        self.queues = []  # (이름, 감싼 블록의 여는 자리, 닫는 자리, concurrent인지, 선언한 타입)
+        self.queues = []  # (이름, 감싼 블록의 여는 자리, 닫는 자리, concurrent인지, 선언한 타입, 선언 첫 줄, 선언 끝 줄)
         for m in re.finditer(r"\b(?:let|var)\s+(\w+)\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\(((?:[^()]|\([^()]*\))*)\)", joined):
             enc = [p for p in pairs if p[0] < m.start() < p[1]]
             o, c = max(enc) if enc else (-1, len(joined))
             self.queues.append((m.group(1), o, c, bool(re.search(r"\battributes:\s*(?:\[[^\]]*)?\.concurrent\b", m.group(2))),
-                                self._type_at(m.start()), joined.count("\n", 0, m.start()) + 1))
+                                self._type_at(m.start()), joined.count("\n", 0, m.start()) + 1,
+                                joined.count("\n", 0, m.end()) + 1))
         # 같은 파일에서 `DispatchQueue(label:)`로 만든 큐 이름. `lockQ`처럼 이름에 queue가 없어도 그 큐의 async는
         # 같은 큐에서 돈다 (desk-ios #107 Damon 리뷰).
         self.queue_names = {q[0] for q in self.queues}
@@ -177,8 +179,24 @@ class Blocks:
         if other:
             owner = full(qual)
             if owner is None:
-                m = re.search(r"\b(?:let|var)\s+" + re.escape(qual) + r"\s*(?::\s*([\w.]+)|=\s*([\w.]+)\s*\()", self.joined)
-                owner = full(m.group(1) or m.group(2)) if m else None
+                # 변수 이름이면 쓰는 자리를 감싼 가장 안쪽 블록의 선언을 따른다. 앞 함수의 `let a = A()`가 다른 타입의
+                # 프로퍼티 `let a: C`를 바꾸지 않는다 (ai-agent-ios #1078 Damon 리뷰).
+                best = None
+                for m in re.finditer(r"\b(?:let|var)\s+" + re.escape(qual) + r"\s*(?::\s*([\w.]+)|=\s*([\w.]+)\s*\()",
+                                     self.joined):
+                    enc = [p for p in self.pairs if p[0] < m.start() < p[1]]
+                    o, c = max(enc) if enc else (-1, len(self.joined))
+                    if o < at < c and (best is None or o > best[0]):
+                        best = (o, m)
+                # 매개변수(`func add(to a: A)`)는 바로 뒤에 여는 함수 본문 안에서 그 타입이다. 다른 함수의 지역 변수가 매개변수의
+                # 타입을 바꾸지 않는다 (ai-agent-ios #1077 Damon 리뷰).
+                for m in re.finditer(r"[(,]\s*(?:\w+\s+)?" + re.escape(qual) + r"\s*:\s*(?:inout\s+)?(?:any\s+)?([\w.]+)",
+                                     self.joined):
+                    k = self.joined.find("{", m.end())
+                    body = [p for p in self.pairs if p[0] == k]
+                    if body and body[0][0] < at < body[0][1] and (best is None or k > best[0]):
+                        best = (k, m)
+                owner = full(best[1].group(1) or best[1].group(2)) if best else None
         # 그 타입에 큐 선언이 없으면 같은 파일의 부모 클래스를 거슬러 올라간다 (sendbird-ios-distribution #151 Damon 리뷰)
         seen = set()
         while owner is not None and owner not in seen and not any(q[4] == owner for q in self.queues) \
@@ -250,7 +268,9 @@ class Blocks:
                 st.pop()
         return st
 
-    def protected(self, i, col=None):
+    def protected(self, i, col=None, static=False):
+        """i줄 col열이 잠금, 직렬 큐, actor 안이라 보호되는지. static이면 static 저장소라 actor 타입은 보호가 아니다.
+        actor의 격리는 인스턴스 저장소만 지킨다 (ai-agent-ios #1078 Codex 리뷰). `@MainActor` 타입은 global actor라 보호다."""
         if col is None:
             col = len(self.code[i])
         st = self.stack_at(i, col)
@@ -262,7 +282,7 @@ class Blocks:
         actor_from = t + 1 if t >= 0 and st[t] in ("task_detached", "async") else 0
         # 함수에만 붙은 actor 표시는 보호로 치지 않는다. 그 함수가 고치는 필드를 actor 밖에서 읽을 수 있다(DeskTicket.update).
         return (any(k == "sync" for k in st[t + 1:])
-                or any(k in ("type_main", "type_actor") for k in st[actor_from:]))
+                or any(k in (("type_main",) if static else ("type_main", "type_actor")) for k in st[actor_from:]))
 
     def queue_lines(self, i, col):
         """i줄 col열을 감싼 블록의 머리가 부르는 큐(`queue.async {`, `lockQ.sync {`)의 선언 줄(1부터). 쓰는 줄은 그대로 두고 큐
@@ -277,7 +297,8 @@ class Blocks:
             elif hs:
                 hs.pop()
         names = {m.group(1) for h in hs for m in re.finditer(r"\b(\w+)\s*\??\.(?:a?sync|asyncAfter|addOperation)\b", h[0])}
-        return {q[5] for q in self.queues if q[0] in names}
+        # 선언을 여러 줄로 썼으면 모든 줄을 넘긴다. `attributes:` 줄만 바꾼 PR도 잡는다 (chat-ios #1891, auth-ios #234 Damon 리뷰).
+        return {n for q in self.queues if q[0] in names for n in range(q[5], q[6] + 1)}
 
     def in_init(self, i, col=0):
         return "init" in self.stack_at(i, col)
@@ -697,7 +718,7 @@ def _check_static_var(path, text, lines, code):
         attr = _prev_attr(code, i)
         if re.search(WRAP, attr):
             continue
-        if b.protected(i):
+        if b.protected(i, static=True):
             continue
         # 선언에 nonisolated(unsafe)를 붙였으면 작성자가 동시 접근을 직접 맡는다는 표시라 넘어간다.
         # 타입이나 초기값의 잠금 이름(`[String: NSLock]`)은 보호가 아니다.
@@ -742,7 +763,7 @@ def _check_static_var(path, text, lines, code):
                                                                      else r"(?:" + alt + r")\.") + tail)
             return rx_cache[(names, inner)]
         writes = [k for k, l2 in enumerate(code)
-                  if k != i and name in l2 and any(not b.protected(k, mw.start()) for mw in rx_at(k).finditer(l2))]
+                  if k != i and name in l2 and any(not b.protected(k, mw.start(), static=True) for mw in rx_at(k).finditer(l2))]
         # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
         # 선언 줄(과 attribute가 있는 윗줄)도 함께 넘긴다. PR이 선언의 보호(@Atomic, nonisolated(unsafe))만 지워도
         # diff 범위가 쓰는 줄의 경고를 버리지 않는다.
@@ -756,7 +777,8 @@ def _check_static_var(path, text, lines, code):
         # (ai-agent-ios #1078 Codex 리뷰).
         # 쓰는 자리를 감싼 블록이 부르는 큐의 선언 줄도 넘긴다. 큐를 concurrent로 바꾼 PR도 잡는다 (ai-agent-ios #1078 Codex 리뷰).
         for k in writes:
-            qd = {q for mw in rx_at(k).finditer(code[k]) if not b.protected(k, mw.start()) for q in b.queue_lines(k, mw.start())}
+            qd = {q for mw in rx_at(k).finditer(code[k]) if not b.protected(k, mw.start(), static=True)
+                  for q in b.queue_lines(k, mw.start())}
             yield k + 1, f"잠금 없는 static var {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", \
                 decl | _type_heads(types, i) | _type_heads(types, k) | qd, full
 
