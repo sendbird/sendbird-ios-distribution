@@ -188,7 +188,7 @@ def _do_receives(code, a, c, val):
     return _receiving_clause(code, a, c, val) is not None
 
 
-def _receiving_clause(code, a, c, val):
+def _receiving_clause(code, a, c, val, at=None):
     """a줄 c열의 do 블록의 catch 가운데 던진 값 val을 받을 수 있는 catch의 순번(0부터) 집합. 받는 catch가 없거나 catch가 없으면
     None. `catch E.b`, `catch E.a, E.b`처럼 enum case만 적은 catch는 val이 그 case(`E.a`, `E.a(1)`)일 때만 받는다. val이나
     catch의 모양을 모르면 받는다고 본다 (desk-ios #107 Damon 리뷰). `catch E.a(1)`처럼 연관값을 비교하거나 where 조건이 붙은
@@ -201,6 +201,15 @@ def _receiving_clause(code, a, c, val):
     # 멤버는 타입의 전체 경로로 찾는다. 같은 파일의 `B.Failure.a` static이 `A.Failure.a` case를 가리지 않는다
     # (ai-agent-ios #1077, uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
     if v:
+        owner, member = v.group(1).rsplit(".", 1)
+        owner = _real_type(joined, owner, "")
+        # 던진 자리를 감싼 타입 안의 같은 이름 타입이 먼저다. `enum B { enum Failure … }` 안의 `throw Failure.own`은
+        # 맨 위의 Failure가 아니라 B.Failure의 멤버다 (sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
+        if at is not None:
+            pos = sum(len(x) + 1 for x in code[:at[0]]) + at[1]
+            paths = {path for path, _ in _type_paths(joined)}
+            owner = next((sc + "." + owner for sc in _scopes_at(joined, pos) if sc + "." + owner in paths), owner)
+        v = re.fullmatch(r"([\w.]+\.\w+)", owner + "." + member)
         found, value = _static_value(joined, *v.group(1).rsplit(".", 1))
         if found:
             v = re.fullmatch(r"([\w.]+\.\w+)", value or "")
@@ -242,7 +251,12 @@ def _receiving_clause(code, a, c, val):
             if owner != other and re.search(r"\benum\s+" + re.escape(owner) + r"\b", joined) and \
                     re.search(r"\b(?:enum|struct|class|actor)\s+" + re.escape(other) + r"\b", joined):
                 continue
-        if not any(cond):
+        # 반드시 받는 catch는 패턴이 없는 `catch`, 모두 묶는 `catch let error`, 던진 값과 같은 타입을 받는 `catch is Failure`뿐이다.
+        # `throw error`처럼 던진 값을 모르거나, 프로토콜이나 모르는 타입을 받는 catch는 받지 못할 수도 있어 그 뒤의 catch도
+        # 치환한 뒤에 닿는다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078,
+        # sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
+        same = v and typ and v.group(1).rsplit(".", 1)[0].split(".")[-1] == typ.group(1).split(".")[-1]
+        if not any(cond) and (not cl.strip() or re.fullmatch(r"\s*(?:let|var)\s+\w+\s*", pats[0]) and len(pats) == 1 or same):
             return maybe | {idx}
         maybe.add(idx)
     return maybe or None
@@ -294,6 +308,41 @@ def _type_paths(joined):
     return out
 
 
+def _scopes_at(joined, pos):
+    """joined의 pos를 감싼 타입(extension 포함)의 전체 경로. 안쪽부터."""
+    out, stack, depth = [], [], 0
+    decl = re.compile(r"\b(enum|struct|class|actor|extension)\s+([\w.]+)[^{;]*\{")
+    p = 0
+    while p < min(pos, len(joined)):
+        m = decl.match(joined, p) if joined[p].isalpha() and (p == 0 or not (joined[p - 1].isalnum() or joined[p - 1] in "_.")) \
+            else None
+        if m and m.end() <= pos:
+            depth += 1
+            stack.append((m.group(2) if m.group(1) == "extension" or not stack else stack[-1][0] + "." + m.group(2), depth))
+            p = m.end()
+            continue
+        if joined[p] == "{":
+            depth += 1
+        elif joined[p] == "}":
+            if stack and stack[-1][1] == depth:
+                stack.pop()
+            depth -= 1
+        p += 1
+    return [path for path, _ in reversed(stack)]
+
+
+def _real_type(joined, name, path):
+    """타입 path 안에 적힌 타입 이름 name을 실제 타입으로. `Self`는 path, `typealias Alias = Failure`의 Alias는 Failure다."""
+    head, _, tail = name.partition(".")
+    if head == "Self":
+        head = path
+    else:
+        m = re.search(r"\btypealias\s+" + re.escape(head) + r"\s*=\s*([\w.]+)", joined)
+        if m:
+            head = m.group(1)
+    return head + ("." + tail if tail else "")
+
+
 def _case_ref(joined, name, strict):
     """name(`Failure.a`, `Failure.Stopped`)이 enum case를 가리키면 True. strict가 아니면 소문자 이름은 그대로 case로 본다.
     strict이면 타입 본문에 `case 이름`으로 선언했어야 한다. `Failure.Nested()`처럼 안쪽 타입을 만드는 식은 case가 아니다."""
@@ -322,20 +371,28 @@ def _static_value(joined, owner, member, seen=()):
         for x in re.finditer(r"\bstatic\s+(let|var|func)\s+" + re.escape(member) + r"\b\s*(?::\s*([\w.]+)\s*)?(=\s*[^\n;]*)?", body):
             found = True
             expr = (x.group(3) or "")[1:].strip()
+            # `Self.a`, `: Self = .a`, `Alias.a`는 그 static을 둔 타입이나 typealias가 가리키는 타입의 case다
+            # (auth-ios #234, ai-agent-ios #1077 Damon 리뷰).
+            expr = re.sub(r"^([\w.]+)(?=\.\w+(?:\s*\(.*\))?$)", lambda t: _real_type(joined, t.group(1), path), expr, flags=re.S)
+            decl = _real_type(joined, x.group(2), path) if x.group(2) else None
             dot = re.fullmatch(r"\.([a-z_]\w*)", expr)
             case = re.fullmatch(r"([\w.]+\.[a-z_]\w*)", expr)
             # `Failure.Stopped(1)`, `.Stopped(1)`처럼 연관값을 넣어 만든 case도 그 case다. 이름이 그 타입의 case로 선언됐을 때만
             # 그렇게 본다 (ai-agent-ios #1077 Damon 리뷰 후속).
             made = re.fullmatch(r"([\w.]+\.\w+)\s*\(.*\)", expr, re.S)
             made_dot = re.fullmatch(r"\.(\w+)\s*\(.*\)", expr, re.S)
-            if x.group(1) != "func" and dot and x.group(2):
-                values.add(x.group(2) + "." + dot.group(1))
+            # `static var`는 다른 곳에서 바꿀 수 있어 처음 값으로 정하지 않는다 (uikit-ios #1535, ai-agent-ios #1077,
+            # sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
+            if x.group(1) == "var":
+                values.add(None)
+            elif x.group(1) != "func" and dot and decl:
+                values.add(decl + "." + dot.group(1))
             elif x.group(1) != "func" and case:
                 values.add(case.group(1))
             elif x.group(1) != "func" and made and _case_ref(joined, made.group(1), strict=True):
                 values.add(made.group(1))
-            elif x.group(1) != "func" and made_dot and x.group(2) and _case_ref(joined, x.group(2) + "." + made_dot.group(1), True):
-                values.add(x.group(2) + "." + made_dot.group(1))
+            elif x.group(1) != "func" and made_dot and decl and _case_ref(joined, decl + "." + made_dot.group(1), True):
+                values.add(decl + "." + made_dot.group(1))
             else:
                 values.add(None)
     if not found:
@@ -611,7 +668,7 @@ def _replace_then_old_range(path, text, lines, code):
                     if t == "throw":
                         val = re.match(r"throw\s+([\w.]+(?:\([^()]*\))?)", line[k:])
                         catcher = next((x + (n,) for x in _enclosing_dos(code, j, k)
-                                        for n in [_receiving_clause(code, x[1], x[2], val.group(1) if val else None)]
+                                        for n in [_receiving_clause(code, x[1], x[2], val.group(1) if val else None, (j, k))]
                                         if n is not None), None)
                     if catcher is not None and (catcher[1], catcher[2]) < (i, m.start()) and \
                             _try_leaves(code, j, k, i, m.start()):

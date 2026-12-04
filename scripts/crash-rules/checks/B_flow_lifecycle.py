@@ -394,13 +394,16 @@ def _own_statics(block, name):
     t = r"(?:" + re.escape(name) + r"|Self)"
     out, refs = set(), {}
     declared = set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", block))
+    # 선언마다 판정한다. `#if`와 `#else`에 같은 이름을 두 번 선언하면 구성마다 담는 값이 다르므로, 모든 선언이 name 타입의 값일 때만
+    # 그 이름을 고른다 (uikit-ios #1535 Damon 리뷰).
+    kinds = {}
     for x in re.finditer(r"\bstatic\s+(?:let|var)\s+(\w+)\s*(?::\s*([\w.]+)\s*)?(?:=\s*([^\n]*))?", block):
         typ, init = x.group(2), (x.group(3) or "").strip()
+        ks = kinds.setdefault(x.group(1), [])
         if typ:
-            if re.fullmatch(r"(?:\w+\.)*" + t, typ):
-                out.add(x.group(1))
+            ks.append(True if re.fullmatch(r"(?:\w+\.)*" + t, typ) else None)
         elif re.match(t + r"\s*\(", init):
-            out.add(x.group(1))
+            ks.append(True)
         else:
             # `case Stopped`처럼 대문자로 시작하는 case도 괄호 없이 가리키면 값이다. `name.Nested()`처럼 부르거나 `.`으로 더 들어가면
             # 안쪽 타입이다 (sendbird-ios-distribution #151 Damon 리뷰).
@@ -409,9 +412,14 @@ def _own_statics(block, name):
             # 이름일 때만 그렇게 보고, 선언이 없는 `name.Nested()`는 지금처럼 안쪽 타입으로 본다 (ai-agent-ios #1077 Codex, Damon 리뷰).
             up = re.match(t + r"\s*\.\s*([A-Z]\w*)\s*\(", init)
             if up and re.search(r"\bcase\s+(?:[^\n;]*,\s*)?" + re.escape(up.group(1)) + r"\b", block):
-                out.add(x.group(1))
-            elif ref:
-                refs[x.group(1)] = ref.group(1) or ref.group(2)
+                ks.append(True)
+            else:
+                ks.append(ref.group(1) or ref.group(2) if ref else None)
+    for a, ks in kinds.items():
+        if all(k is True for k in ks):
+            out.add(a)
+        elif all(k for k in ks):
+            refs[a] = [k for k in ks if k is not True]
     for x in re.finditer(r"\bstatic\s+func\s+(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?:throws\s*)?->\s*(?:\w+\.)*" + t + r"\b(?![.\w])(?!\s*[?!])",
                          block):
         out.add(x.group(1))
@@ -422,8 +430,8 @@ def _own_statics(block, name):
     grew = True
     while grew:
         grew = False
-        for a, b in refs.items():
-            if a not in out and (b in out or b not in declared):
+        for a, bs in refs.items():
+            if a not in out and all(b in out or b not in declared for b in bs):
                 out.add(a)
                 grew = True
     return out
