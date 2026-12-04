@@ -129,9 +129,9 @@ def _block_head(code, a, c):
 
 
 def _passable_blocks(code, i, col, name):
-    """i줄 col열을 감싼 블록 중, 안쪽부터 끝나도 계속 볼 수 있는 블록의 수. 함수와 클로저, guard의 else, defer, 그리고 같은
-    이름을 새로 묶는 `for name in`과 `if let name`은 끝나면 그만 본다."""
-    bal, n = 0, 0
+    """i줄 col열을 감싼 블록 중, 안쪽부터 끝나도 계속 볼 수 있는 블록의 수와, 그 자리를 감싼 함수나 클로저가 열리는 줄.
+    함수와 클로저, guard의 else, defer, 그리고 같은 이름을 새로 묶는 `for name in`과 `if let name`은 끝나면 그만 본다."""
+    bal, n, stop = 0, 0, None
     for a in range(i, max(-1, i - 300), -1):
         s = code[a][:col] if a == i else code[a]
         for c in range(len(s) - 1, -1, -1):
@@ -143,13 +143,13 @@ def _passable_blocks(code, i, col, name):
                     continue
                 head = _block_head(code, a, c)
                 if not _PASS_HEAD.match(head):
-                    return n
+                    return (n if stop is None else stop), a
                 f = re.match(r"\s*for\s+(?:case\s+)?(.*?)\s+in\b", head)
-                if (f and re.search(r"\b" + name + r"\b", f.group(1))) or re.search(
-                        r"\b(?:let|var)\s+" + name + r"\b", head):
-                    return n
+                if stop is None and ((f and re.search(r"\b" + name + r"\b", f.group(1))) or re.search(
+                        r"\b(?:let|var)\s+" + name + r"\b", head)):
+                    stop = n
                 n += 1
-    return n
+    return (n if stop is None else stop), max(0, i - 40)
 
 
 def _replace_then_old_range(path, text, lines, code):
@@ -161,13 +161,16 @@ def _replace_then_old_range(path, text, lines, code):
     for i, l in enumerate(code):
         m = re.search(r"\breplaceCharacters\(\s*in:\s*(\w+)\.range\b", l)
         if not m: continue
-        aliases = {}
-        for a in range(max(0, i - 40), min(i + 13, len(code))):
-            x = alias.search(code[a])
-            if x and x.group(1) != x.group(2):
-                aliases[x.group(1)] = x.group(2)
-        name, recv = re.escape(m.group(1)), _same_string(_receiver(l, m.start()), aliases)
-        allowed = _passable_blocks(code, i, m.start(), name)
+        name = re.escape(m.group(1))
+        allowed, top = _passable_blocks(code, i, m.start(), name)
+        # 별칭은 치환한 함수 안에서, 그 이름을 쓰는 줄보다 앞에 선언한 것만 따른다. 뒤 함수의 같은 이름이나 뒤에 선언한 별칭이
+        # 앞의 이름을 바꾸지 않는다 (auth-ios #234 Damon 리뷰).
+        decls = [(a, x.group(1), x.group(2)) for a in range(top, min(i + 13, len(code)))
+                 for x in [alias.search(code[a])] if x and x.group(1) != x.group(2)]
+
+        def aliases_before(j):
+            return {n: t for a, n, t in decls if a < j}
+        recv = _same_string(_receiver(l, m.start()), aliases_before(i))
         bind = re.compile(r"(?:\b(?:let|var)\s+|(?<![\w.])(?=\w+\s*=[^=]))" + name + r"\b\s*(?::[^=]*)?=(?!=)")
         use = re.compile(r"\.(addAttribute|addAttributes|setAttributes)\(.*range:\s*" + name + r"\.range\b")
         # fresh: 다시 찾은 범위가 유효한 가장 얕은 깊이. alt: 치환한 분기가 끝나고 이어지는 else, catch 분기의 깊이
@@ -206,7 +209,7 @@ def _replace_then_old_range(path, text, lines, code):
                     continue
                 # 치환한 문자열과 속성을 붙이는 문자열이 다르면 범위가 그대로다 (ai-agent-ios #1077 Codex 리뷰).
                 if fresh is None and (alt is None or depth <= alt) and \
-                        _same_string(_receiver(line, k + 1), aliases) == recv:
+                        _same_string(_receiver(line, k + 1), aliases_before(j)) == recv:
                     yield j + 1, "치환 전 match.range로 속성을 붙임. 치환 뒤 문자열이 짧아지면 NSRangeException"
             if out:
                 break

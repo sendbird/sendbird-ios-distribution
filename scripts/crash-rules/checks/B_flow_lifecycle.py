@@ -284,8 +284,10 @@ def _is_closure_brace(code, j, k):
     return rest.count("(") > rest.count(")")
 
 
-def _catches_all(code, o):
-    """o의 `{`로 여는 do 블록 뒤에 모든 오류를 받는 catch(`catch {`, `catch let error {`, `catch _ {`)가 있는지."""
+def _catches_all(code, o, thrown=None):
+    """o의 `{`로 여는 do 블록 뒤에 모든 오류를 받는 catch(`catch {`, `catch let error {`, `catch _ {`)가 있는지.
+    thrown이 `E.a`처럼 던지는 값이면 그 값을 받는 catch(`catch E.a`, `catch E.a, E.b`, `catch is E`)도 받는 것으로 본다
+    (desk-ios #107 Damon 리뷰)."""
     c = _close_of(code, o[0], o[1], len(code) - 1)
     while c is not None:
         line, off = c[0], c[1] + 1
@@ -302,6 +304,11 @@ def _catches_all(code, o):
         # `catch _ {}`도 모든 오류를 받는다. `where`가 붙으면 조건이 거짓인 오류는 내보낸다 (auth-ios #234, ai-agent-ios #1078 Damon 리뷰).
         if re.fullmatch(r"\s*(?:_|(?:let|var)\s+\w+)?\s*", pattern):
             return True
+        if thrown and "where" not in re.findall(r"\w+", pattern):
+            for p in (x.strip() for x in pattern.split(",")):
+                t = re.fullmatch(r"is\s+([\w.]+)", p)
+                if p == thrown or (t and re.match(re.escape(t.group(1)) + r"\b(?:\.\w+|\s*\()", thrown)):
+                    return True
         c = _close_of(code, br[0], br[1], len(code) - 1)
     return False
 
@@ -322,7 +329,9 @@ def _exits_scope(code, j, k, scope, kw="return", label=None):
         # 모든 오류를 받는 catch가 붙은 do 블록 안의 throw는 그 catch로 가서 블록을 빠져나가지 않는다
         # (ai-agent-ios #1077 Damon 리뷰). `catch Failure.a`, `catch let e where ok`만 있으면 다른 오류는 do 밖으로 나간다
         # (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
-        if kw in ("throw", "try") and re.search(r"(?:^|[\s}])do\s*$", head) and _catches_all(code, o):
+        thrown = re.match(r"throw\s+([\w.]+(?:\([^()]*\))?)\s*(?:[;}]|$)", code[j][k:]) if kw == "throw" else None
+        if kw in ("throw", "try") and re.search(r"(?:^|[\s}])do\s*$", head) and \
+                _catches_all(code, o, thrown.group(1) if thrown else None):
             return False
         if kw in ("break", "continue") and label:
             # `break outer`와 `continue outer`는 이름표를 붙인 문장까지만 끝낸다. 이름표는 윗줄에 따로 있어도 된다

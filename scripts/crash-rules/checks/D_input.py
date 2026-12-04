@@ -38,7 +38,7 @@ def _base_of(bound):
     return m.group(1).split(".")[-1] if m else None
 
 
-SQLITE_BIND = re.compile(r"\bsqlite3_bind_(?:text|text16|blob|blob64)\s*\(")
+SQLITE_BIND = re.compile(r"\bsqlite3_bind_(text|text16|blob|blob64)\s*\(")
 
 
 def _check_sqlite_bind(path, text, lines, code):
@@ -64,17 +64,21 @@ def _check_sqlite_bind(path, text, lines, code):
         args.append(joined[start:i - 1].strip())
         if args and not args[-1]:
             args.pop()
+        # sqlite3.h: text, text16, blob의 세 번째 인자(값)가 NULL이면 sqlite3_bind_null()과 같아 읽을 버퍼가 없다
+        # (ai-agent-ios #1077 Codex 리뷰). blob64는 헤더가 같은 말을 적지 않아 지금처럼 본다.
+        if m.group(1) != "blob64" and len(args) > 2 and args[2] == "nil":
+            continue
         if args and args[-1] in ("nil", "SQLITE_STATIC"):
             out.append((joined.count("\n", 0, m.start()) + 1, "sqlite3_bind_text/blob에 SQLITE_STATIC(nil)을 넘김"))
     return out
 
 
-def _nested_args(depth):
-    """괄호를 depth겹까지 짝지어 인자 목록을 읽는 정규식(SwiftLint용)."""
+def _nested_args(depth, one=False):
+    """괄호를 depth겹까지 짝지어 인자 목록을 읽는 정규식(SwiftLint용). one이면 맨 바깥 쉼표 앞까지 인자 하나만 읽는다."""
     inner = r"\([^()]*\)"
     for _ in range(depth - 1):
         inner = r"\((?:[^()]|" + inner + r")*\)"
-    return r"(?:[^()]|" + inner + r")*"
+    return r"(?:[^()" + ("," if one else "") + r"]|" + inner + r")*"
 
 
 def _check_loop_index(path, text, lines, code):
@@ -353,7 +357,9 @@ RULES = [
      # regex는 SwiftLint용이다. 정규식은 괄호를 셀 수 없어 인자 안의 괄호를 여섯 겹까지만 짝짓는다.
      "check": _check_sqlite_bind,
      "multiline": True,
-     "regex": r"\bsqlite3_bind_(?:text|text16|blob|blob64)\s*\(" + _nested_args(6) + r",\s*(?:nil|SQLITE_STATIC)\s*,?\s*\)"},
+     # 세 번째 인자(값)가 nil인 text, text16, blob은 SQL NULL이라 뺀다.
+     "regex": r"\bsqlite3_bind_(?:(?:text|text16|blob)\s*\((?!" + _nested_args(6, True) + r"," + _nested_args(6, True)
+              + r",\s*nil\s*,)|blob64\s*\()" + _nested_args(6) + r",\s*(?:nil|SQLITE_STATIC)\s*,?\s*\)"},
     # INPUT-10: 길이까지 포함하는 닫힌 범위(0...count)로 순회. 마지막 한 칸이 범위 밖
     {"id": "INPUT-10", "type": "input", "level": "error", "title": "0...count(length)로 순회해 한 칸 넘음",
      "files": SDK, "skip_files": SKIP,

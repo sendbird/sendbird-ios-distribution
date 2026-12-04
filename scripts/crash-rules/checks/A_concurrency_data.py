@@ -36,12 +36,15 @@ class Blocks:
         self.events = []   # 줄 안의 (열, "push", kind) / (열, "pop")
         self.locked = []   # 줄이 lock()과 unlock() 사이인지
         self.lock_depth = []  # 가장 안쪽 lock()을 부른 곳의 블록 깊이. 잠금 밖이면 None
-        stack, lock_depths = [], []
+        self.hstart = []   # 줄 시작 시점에 열린 블록의 머리 사본
+        self.hevents = []  # 줄 안의 (열, "push", 머리) / (열, "pop", None)
+        stack, heads, lock_depths = [], [], []
         prev = ""
         # `attributes: .concurrent`로 만든 큐의 일반 async, sync 블록은 동시에 돌 수 있어 보호가 아니다
         # (ai-agent-ios #1078 Codex 리뷰). 같은 파일에 같은 이름의 큐가 여럿이면 쓰는 자리를 감싼 가장 안쪽 블록의 선언을
         # 따른다 (chat-ios #1891, uikit-ios #1535 Damon 리뷰).
         joined = "\n".join(code)
+        self.joined = joined
         self.offsets = [0]
         for line in code:
             self.offsets.append(self.offsets[-1] + len(line) + 1)
@@ -63,13 +66,14 @@ class Blocks:
             enc = [p for p in pairs if p[0] < m.start() < p[1]]
             o, c = max(enc) if enc else (-1, len(joined))
             self.queues.append((m.group(1), o, c, bool(re.search(r"\battributes:\s*(?:\[[^\]]*)?\.concurrent\b", m.group(2))),
-                                self._type_at(m.start())))
+                                self._type_at(m.start()), joined.count("\n", 0, m.start()) + 1))
         # 같은 파일에서 `DispatchQueue(label:)`로 만든 큐 이름. `lockQ`처럼 이름에 queue가 없어도 그 큐의 async는
         # 같은 큐에서 돈다 (desk-ios #107 Damon 리뷰).
         self.queue_names = {q[0] for q in self.queues}
         for i, line in enumerate(code):
             self.start.append(list(stack))
-            ev = []
+            self.hstart.append(list(heads))
+            ev, hev = [], []
             if LOCK_CALL.search(line):
                 lock_depths.append(len(stack))
             self.locked.append(bool(lock_depths))
@@ -96,20 +100,28 @@ class Blocks:
                             if re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bsubscript\b", code[k]):
                                 head = code[k].split("{")[0]
                                 break
-                    kind = self._kind(head, stack, prev if head is not prev else "", self._concurrent_at(i, c),
-                                      self.queue_names)
+                    # `A.queue.async`나 `a.queue.async`처럼 큐 이름 앞에 붙은 이름 (sendbird-ios-distribution #151 Damon 리뷰)
+                    qual = re.search(r"(?<![\w.])(\w+)\s*\??\.\w+\s*\??\.(?:a?sync|asyncAfter|addOperation)\b[^{]*$", head)
+                    kind = self._kind(head, stack, prev if head is not prev else "",
+                                      self._concurrent_at(i, c, qual.group(1) if qual else None), self.queue_names)
                     stack.append(kind)
                     ev.append((c, "push", kind))
+                    heads.append(head)
+                    hev.append((c, "push", head))
                 elif ch == "}":
                     if stack:
                         stack.pop()
                     ev.append((c, "pop", None))
+                    if heads:
+                        heads.pop()
+                    hev.append((c, "pop", None))
                     while lock_depths and lock_depths[-1] > len(stack):
                         lock_depths.pop()
             # 분기 안의 unlock()은 그 분기만 끝낸다. lock()과 같은 깊이의 unlock()만 잠금 구간을 닫는다.
             if UNLOCK_CALL.search(line) and "defer" not in line and lock_depths and len(stack) <= lock_depths[-1]:
                 lock_depths.pop()
             self.events.append(ev)
+            self.hevents.append(hev)
             if line.strip():
                 prev = line
 
@@ -118,22 +130,34 @@ class Blocks:
         enc = [t for t in self.type_spans if t[1] < at < t[2]]
         return max(enc, key=lambda t: t[1])[0] if enc else None
 
-    def _concurrent_at(self, i, c):
+    def _concurrent_at(self, i, c, qual=None):
         """i줄 c열에서 concurrent 큐인 이름들. 그 자리를 감싼 가장 안쪽 선언을 따른다. 감싼 선언이 없으면
         (`extension`에서 쓰는 경우 등) 그 자리의 타입에 선언한 큐를 따른다. 그것도 없으면 그 이름의 선언이 모두 concurrent일 때만
-        concurrent로 본다."""
+        concurrent로 본다. `A.queue`나 `a.queue`처럼 다른 이름을 붙여 부르면(qual) 쓰는 자리가 아니라 A나 a의 타입에 선언한 큐를
+        따르고, 타입을 모르면 그 이름의 선언 중 하나라도 concurrent일 때 concurrent로 본다."""
         at = self.offsets[i] + c
-        owner = self._type_at(at)
+        owner, other = self._type_at(at), qual not in (None, "self", "Self")
+        if other:
+            names = {t[0] for t in self.type_spans}
+            if qual in names:
+                owner = qual
+            else:
+                m = re.search(r"\b(?:let|var)\s+" + re.escape(qual) + r"\s*(?::\s*([\w.]+)|=\s*([\w.]+)\s*\()", self.joined)
+                t = (m.group(1) or m.group(2)).split(".")[-1] if m else None
+                owner = t if t in names else None
         out = set()
         for name in {q[0] for q in self.queues}:
             decls = [q for q in self.queues if q[0] == name]
-            inner = [q for q in decls if q[1] < at < q[2]]
+            inner = [] if other else [q for q in decls if q[1] < at < q[2]]
             owned = [q for q in decls if owner is not None and q[4] == owner]
             if inner:
                 if max(inner, key=lambda q: q[1])[3]:
                     out.add(name)
             elif owned:
                 if all(q[3] for q in owned):
+                    out.add(name)
+            elif other:
+                if any(q[3] for q in decls):
                     out.add(name)
             elif all(q[3] for q in decls):
                 out.add(name)
@@ -195,6 +219,21 @@ class Blocks:
         # 함수에만 붙은 actor 표시는 보호로 치지 않는다. 그 함수가 고치는 필드를 actor 밖에서 읽을 수 있다(DeskTicket.update).
         return (any(k == "sync" for k in st[t + 1:])
                 or any(k in ("type_main", "type_actor") for k in st[actor_from:]))
+
+    def queue_lines(self, i, col):
+        """i줄 col열을 감싼 블록의 머리가 부르는 큐(`queue.async {`, `lockQ.sync {`)의 선언 줄(1부터). 쓰는 줄은 그대로 두고 큐
+        선언에 `attributes: .concurrent`만 더한 PR도 그 쓰기 경고를 diff 범위에 넣으려고 의존 줄로 넘긴다 (ai-agent-ios #1078
+        Codex 리뷰)."""
+        hs = list(self.hstart[i])
+        for c, op, h in self.hevents[i]:
+            if c >= col:
+                break
+            if op == "push":
+                hs.append(h)
+            elif hs:
+                hs.pop()
+        names = {m.group(1) for h in hs for m in re.finditer(r"\b(\w+)\s*\??\.(?:a?sync|asyncAfter|addOperation)\b", h)}
+        return {q[5] for q in self.queues if q[0] in names}
 
     def in_init(self, i, col=0):
         return "init" in self.stack_at(i, col)
@@ -671,9 +710,11 @@ def _check_static_var(path, text, lines, code):
         full = f"{owner[0]}.{name}" if owner else name
         # 선언과 쓰는 줄을 감싼 타입의 선언 줄(과 윗줄)도 넘긴다. 타입의 `@MainActor`만 지운 PR도 잡는다
         # (ai-agent-ios #1078 Codex 리뷰).
+        # 쓰는 자리를 감싼 블록이 부르는 큐의 선언 줄도 넘긴다. 큐를 concurrent로 바꾼 PR도 잡는다 (ai-agent-ios #1078 Codex 리뷰).
         for k in writes:
+            qd = {q for mw in rx_at(k).finditer(code[k]) if not b.protected(k, mw.start()) for q in b.queue_lines(k, mw.start())}
             yield k + 1, f"잠금 없는 static var {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", \
-                decl | _type_heads(types, i) | _type_heads(types, k), full
+                decl | _type_heads(types, i) | _type_heads(types, k) | qd, full
 
 
 # SHARED-02: NSMapTable, NSHashTable, NSMutable* 컨테이너를 잠금 밖에서 고치거나 순회함
@@ -727,7 +768,7 @@ def _check_shared_collection(path, text, lines, code):
         return
     rx = re.compile(r"(?<![\w.$])(?:self\.)?(" + "|".join(sorted({re.escape(n) for _, n in names})) + r")\s*\??\s*"
                     r"(\[[^\]]*\]\s*(=|\+=|-=)(?!=)|\.(append|insert|remove\w*|update\w*|formUnion|subtract|merge|sort|reverse|popLast|popFirst|swapAt)\s*\(|(\+=|-=)|=(?!=)\s*\S)")
-    writes = {}
+    writes, cols = {}, {}
     for i, l in enumerate(code):
         for m in rx.finditer(l):
             n = m.group(1)
@@ -741,6 +782,7 @@ def _check_shared_collection(path, text, lines, code):
                 continue
             if i + 1 not in writes.setdefault(key, []):
                 writes[key].append(i + 1)
+                cols[(key, i + 1)] = m.start()
     # 잠금 밖에서 쓰는 줄마다 알린다. 선언 줄에 한 번만 알리면 메서드에 쓰기를 새로 더한 PR에서
     # 선언 줄이 바뀌지 않아 diff 범위에 가려진다 (ai-agent-ios #1078 Codex 리뷰).
     # SHARED-01처럼 선언 줄과 그 윗줄도 함께 넘겨, 선언의 보호만 지운 PR도 쓰는 줄의 경고를 낸다.
@@ -750,7 +792,7 @@ def _check_shared_collection(path, text, lines, code):
         full = f"{key[0]}.{key[1]}" if key[0] else key[1]
         for w in ws:
             yield w, f"공유 객체의 컬렉션 {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", \
-                decl | _type_heads(types, i) | _type_heads(types, w - 1), full
+                decl | _type_heads(types, i) | _type_heads(types, w - 1) | b.queue_lines(w - 1, cols[(key, w)]), full
 
 
 # SHARED-04: 여러 스레드가 쓰는 큐, 세션, 잠금, 중복 제거기를 lazy var로 만듦 (처음 접근이 겹치면 둘이 생김)
