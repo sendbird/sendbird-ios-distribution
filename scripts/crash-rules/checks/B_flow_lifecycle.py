@@ -341,8 +341,8 @@ def _is_value_of(code, thrown, name):
         # 선언 없이 extension만 있는 다른 모듈 타입(`extension Ext.Failure`)에 그 멤버가 없으면 모듈 쪽 선언을 모르므로 그 타입의 값으로
         # 본다. 아래 repo 조회와 같은 판단이다 (ai-agent-ios #1077 Damon 리뷰).
         unknown = True
-        for es in groups.values():
-            if member in set().union(*(e[2] for e in es)) or member in _own_statics("\n".join(e[5] for e in es), short):
+        for key, es in groups.items():
+            if member in set().union(*(e[2] for e in es)) or member in _own_statics("\n".join(e[5] for e in es), short, key):
                 return True
             if any(e[1] for e in es) or member in set().union(*(e[3] for e in es)):
                 unknown = False
@@ -367,7 +367,7 @@ def _is_value_of(code, thrown, name):
             # `extension Failure`는 다른 타입이다 (ai-agent-ios #1077 Damon 리뷰).
             blocks = [_flat(b) for b in _extension_blocks(joined, name if "." in name else short)]
             if any(re.search(r"\bstatic\s+(?:let|var|func)\s+" + re.escape(member) + r"\b", b) for b in blocks):
-                return member in _own_statics("\n".join(blocks), short)
+                return member in _own_statics("\n".join(blocks), short, name if "." in name else None)
             return True
         # 같은 경로의 선언과 extension은 한 타입이라 함께 본다. 본문의 `foreign: Error = Other.a`를 다른 extension의
         # `forwarded = Failure.foreign`이 가리키면 다른 오류다 (auth-ios #234, ai-agent-ios #1078 Damon 리뷰). 다른 모듈 타입의
@@ -376,8 +376,8 @@ def _is_value_of(code, thrown, name):
         for e in ents:
             groups.setdefault(e[0], []).append(e)
         unknown = True
-        for es in groups.values():
-            if member in set().union(*(e[2] for e in es)) or member in _own_statics("\n".join(e[5] for e in es), short):
+        for key, es in groups.items():
+            if member in set().union(*(e[2] for e in es)) or member in _own_statics("\n".join(e[5] for e in es), short, key):
                 return True
             if any(e[1] for e in es) or member in set().union(*(e[3] for e in es)):
                 unknown = False
@@ -386,12 +386,19 @@ def _is_value_of(code, thrown, name):
         "\n".join(_flat(b) for b in _extension_blocks(joined, short, "extension|enum|struct|class|actor")), short)
 
 
-def _own_statics(block, name):
+def _own_statics(block, name, path=None):
     """block에 선언한 static 멤버 중 name 타입의 값을 담는 것들의 이름. `static let a = name(…)`, `= name.b`,
     `static let a: name = …`, `static func a(…) -> name`처럼 선언 타입이나 초기값이 name(또는 Self)인 것만 고른다.
     `static let wrapped: Error = Other.a`는 다른 오류를 담을 수 있어 고르지 않고, 그것을 가리키는 `= name.wrapped`도 고르지 않는다. `Self.Nested()`, `name.Nested()`,
     `-> name.Nested`처럼 대문자로 시작하는 안쪽 타입은 다른 오류 타입이라 고르지 않는다 (ai-agent-ios #1077 Codex, Damon 리뷰)."""
     t = r"(?:" + re.escape(name) + r"|Self)"
+    # 초기값은 타입의 전체 경로로 적을 수도 있다. `enum A { enum Failure { static let own = A.Failure.a } }`의 own도 A.Failure의
+    # 값이다. path(`A.Failure`)의 바깥 이름만 앞에 붙일 수 있어, 다른 타입의 같은 이름(`B.Failure.a`)은 고르지 않는다
+    # (ai-agent-ios #1077 Damon 리뷰).
+    q = ""
+    for part in (path or "").split(".")[:-1]:
+        q = r"(?:" + q + re.escape(part) + r"\s*\.\s*)?"
+    ti = r"(?:" + q + re.escape(name) + r"|Self)"
     out, refs = set(), {}
     declared = set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", block))
     # 선언마다 판정한다. `#if`와 `#else`에 같은 이름을 두 번 선언하면 구성마다 담는 값이 다르므로, 모든 선언이 name 타입의 값일 때만
@@ -402,16 +409,20 @@ def _own_statics(block, name):
         ks = kinds.setdefault(x.group(1), [])
         if typ:
             ks.append(True if re.fullmatch(r"(?:\w+\.)*" + t, typ) else None)
-        elif re.match(t + r"\s*\(", init):
+        elif re.match(ti + r"\s*\(", init):
             ks.append(True)
         else:
             # `case Stopped`처럼 대문자로 시작하는 case도 괄호 없이 가리키면 값이다. `name.Nested()`처럼 부르거나 `.`으로 더 들어가면
             # 안쪽 타입이다 (sendbird-ios-distribution #151 Damon 리뷰).
-            ref = re.match(t + r"\s*\.\s*(?:([a-z_]\w*)\b(?!\s*\.\s*[A-Z])|([A-Z]\w*)\b(?!\s*[.(]))", init)
+            ref = re.match(ti + r"\s*\.\s*(?:([a-z_]\w*)\b(?!\s*\.\s*[A-Z])|([A-Z]\w*)\b(?!\s*[.(]))", init)
             # 연관값이 있는 대문자 case(`case Stopped(Int)`)를 `name.Stopped(1)`로 만들면 그 타입의 값이다. 이 블록에 case로 선언한
             # 이름일 때만 그렇게 보고, 선언이 없는 `name.Nested()`는 지금처럼 안쪽 타입으로 본다 (ai-agent-ios #1077 Codex, Damon 리뷰).
-            up = re.match(t + r"\s*\.\s*([A-Z]\w*)\s*\(", init)
-            if up and re.search(r"\bcase\s+(?:[^\n;]*,\s*)?" + re.escape(up.group(1)) + r"\b", block):
+            up = re.match(ti + r"\s*\.\s*([A-Z]\w*)\s*\(", init)
+            # `case other(Int, Nested)`의 Nested는 연관값 타입이라 case 이름이 아니다. 괄호를 지운 뒤 쉼표로 나눈 이름만 본다
+            # (ai-agent-ios #1077 Codex, Damon 리뷰).
+            names = {y.group(1) for c in re.finditer(r"\bcase\s+([^\n;]+)", block)
+                     for y in re.finditer(r"(?:^|,)\s*(\w+)", re.sub(r"=[^,]*", "", _unparen(c.group(1))))}
+            if up and up.group(1) in names:
                 ks.append(True)
             else:
                 ks.append(ref.group(1) or ref.group(2) if ref else None)
@@ -519,8 +530,16 @@ def _file_entries(text, name):
             for c in re.finditer(r"\bcase\s+([^\n;]+)", flat):
                 cases |= {y.group(1) for y in re.finditer(r"(?:^|,)\s*(\w+)", re.sub(r"\([^()]*\)|=[^,]*", "", c.group(1)))}
         out.append((".".join(outer + [written]), kind != "extension", cases,
-                    set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", flat)), _own_statics(flat, name), flat))
+                    set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", flat)), _own_statics(flat, name, ".".join(outer + [written])), flat))
     return out
+
+
+def _unparen(text):
+    """text의 괄호를 안쪽부터 모두 지운다. `other((Int, Int), Nested)`도 `other`만 남는다."""
+    prev = None
+    while text != prev:
+        text, prev = re.sub(r"\([^()]*\)", "", text), text
+    return text
 
 
 def _flat(block):

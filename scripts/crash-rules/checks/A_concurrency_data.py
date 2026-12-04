@@ -723,10 +723,33 @@ def _check_field_through_subscript(path, text, lines, code):
         if re.fullmatch(r"(true|false|-?\d+(\.\d+)?)", rhs):
             continue
         base = m.group(1)
-        # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다
-        if any(re.search(r"\bvar\s+" + base + r"\b", code[k]) for k in range(max(0, i - 30), i)):
+        # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다. 줄 수로 자르지 않고, 선언을 감싼 블록이
+        # 바꾸는 줄까지 이어지는지로 본다. 긴 case 분기의 `var next`도 같은 사본이다 (ai-agent-ios #1078 Codex 리뷰).
+        if _local_var_in_scope(code, base, i):
             continue
         yield i + 1, "컬렉션에서 꺼낸 캐시 객체의 필드를 잠금 없이 바꿉니다"
+
+
+def _local_var_in_scope(code, name, i):
+    """i줄 앞, i줄을 감싼 함수 안에서 `var name`을 선언했고 그 선언을 감싼 블록이 i줄까지 닫히지 않았는지."""
+    def stays_open(a, col):
+        depth = 0
+        for x in range(a, i):
+            for ch in code[x][col if x == a else 0:]:
+                depth += ch == "{"
+                depth -= ch == "}"
+                if depth < 0:
+                    return False
+        return True
+    for k in range(i - 1, max(-1, i - 400), -1):
+        d = re.search(r"\bvar\s+" + re.escape(name) + r"\b", code[k])
+        if d and stays_open(k, d.end()):
+            return True
+        # i줄을 감싼 함수의 머리에서 멈춘다. 그 앞의 선언은 다른 함수나 타입의 것이다.
+        if re.search(r"\b(?:func|init|deinit)\b", code[k]) and "{" in code[k] and \
+                sum(code[x].count("{") - code[x].count("}") for x in range(k, i)) > 0:
+            return False
+    return False
 
 
 # FIELD-04: 직렬 큐 블록 안에서 Task를 만들어, 큐가 지키는 순서가 Task 생성 순서뿐임

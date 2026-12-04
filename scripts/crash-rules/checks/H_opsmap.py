@@ -73,6 +73,11 @@ def _cond_bindings(text, name):
     return sorted(out)
 
 
+def _depth(text):
+    """text를 읽은 뒤 열려 있는 괄호, 대괄호, 중괄호의 수."""
+    return sum(text.count(c) for c in "([{") - sum(text.count(c) for c in ")]}")
+
+
 def _local_live(text, name, at):
     """text 안의 지역 선언 `let name`, `var name` 가운데 at 자리에서 아직 유효한 것이 있는지. 선언을 감싼 블록이 at 전에 끝났으면
     그 이름은 블록 밖에서 다시 바깥의 이름이다. 안쪽 if나 do에서 끝난 `guard let db = handle` 뒤의 `sqlite3_close(db)`는 저장
@@ -89,8 +94,10 @@ def _local_live(text, name, at):
         if p < len(text):
             conds.append((k.end(), p, _block_end(text, p)))
     for d in re.finditer(r"\b(?:let|var)\s+" + re.escape(name) + r"\b", text):
-        # 조건 안 클로저의 if처럼 겹치면 가장 안쪽 조건의 binding이다
-        body = max(((b, p, e) for b, p, e in conds if b <= d.start() < p), default=None)
+        # 조건 안 클로저의 if처럼 겹치면 가장 안쪽 조건의 binding이다. 조건의 괄호나 클로저 안(`contains(where: { let db = item … })`)의
+        # 선언은 조건의 binding이 아니라 그 클로저의 지역 이름이다. 클로저 안에서만 유효하다 (uikit-ios #1535, ai-agent-ios #1078
+        # Damon 리뷰).
+        body = max(((b, p, e) for b, p, e in conds if b <= d.start() < p and _depth(text[b:d.start()]) == 0), default=None)
         body = body[1:] if body else None
         if body:
             if body[0] < at <= body[1]:

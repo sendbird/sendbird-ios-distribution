@@ -188,11 +188,12 @@ def _do_receives(code, a, c, val):
     return _receiving_clause(code, a, c, val) is not None
 
 
-def _receiving_clause(code, a, c, val, at=None):
+def _receiving_clause(code, a, c, val, at=None, full=False):
     """a줄 c열의 do 블록의 catch 가운데 던진 값 val을 받을 수 있는 catch의 순번(0부터) 집합. 받는 catch가 없거나 catch가 없으면
     None. `catch E.b`, `catch E.a, E.b`처럼 enum case만 적은 catch는 val이 그 case(`E.a`, `E.a(1)`)일 때만 받는다. val이나
     catch의 모양을 모르면 받는다고 본다 (desk-ios #107 Damon 리뷰). `catch E.a(1)`처럼 연관값을 비교하거나 where 조건이 붙은
-    catch는 받지 못할 수도 있어 그 뒤의 catch도 집합에 넣고, 반드시 받는 catch에서 멈춘다 (ai-agent-ios #1077 Codex 리뷰)."""
+    catch는 받지 못할 수도 있어 그 뒤의 catch도 집합에 넣고, 반드시 받는 catch에서 멈춘다 (ai-agent-ios #1077 Codex 리뷰).
+    full이면 (집합, 반드시 받는 catch가 있는지)를 돌려준다. 반드시 받는 catch가 없으면 오류가 바깥 do로 이어질 수 있다."""
     v = re.fullmatch(r"([\w.]+\.\w+)(?:\(.*\))?", val or "", re.S)
     joined = "\n".join(code)
     # `enum Errors { static let forwarded = Failure.a }`처럼 이 파일 타입의 static 멤버를 던지면 그 멤버가 담은 값으로 비교한다.
@@ -200,19 +201,32 @@ def _receiving_clause(code, a, c, val, at=None):
     # case다. `Failure()`나 함수처럼 값을 알 수 없으면 catch의 모양과 비교하지 않고 받는다고 본다 (auth-ios #234 Damon 리뷰).
     # 멤버는 타입의 전체 경로로 찾는다. 같은 파일의 `B.Failure.a` static이 `A.Failure.a` case를 가리지 않는다
     # (ai-agent-ios #1077, uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
+    scopes = _scopes_at(joined, sum(len(x) + 1 for x in code[:at[0]]) + at[1]) if at is not None else []
+    vt = None
+
+    def real(name):
+        # catch 쪽 이름도 throw 쪽과 같이 푼다. `catch Alias.a`는 `typealias Alias = Failure`의 `Failure.a`다
+        # (uikit-ios #1535 Damon 리뷰). 감싼 타입을 모르는 `Self`는 그대로 둔다.
+        out = _real_type(joined, name, scopes[0] if scopes else "")
+        return name if out.startswith(".") or not out else out
     if v:
         owner, member = v.group(1).rsplit(".", 1)
-        owner = _real_type(joined, owner, "")
+        # `throw Self.stopped`의 Self는 던진 자리를 감싼 타입이다. 감싼 타입을 모르면 값을 모르는 것으로 본다
+        # (ai-agent-ios #1077 Codex, Damon 리뷰, chat-ios #1891 Damon 리뷰).
+        owner = _real_type(joined, owner, scopes[0] if scopes else "")
         # 던진 자리를 감싼 타입 안의 같은 이름 타입이 먼저다. `enum B { enum Failure … }` 안의 `throw Failure.own`은
         # 맨 위의 Failure가 아니라 B.Failure의 멤버다 (sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
-        if at is not None:
-            pos = sum(len(x) + 1 for x in code[:at[0]]) + at[1]
+        if owner and scopes:
             paths = {path for path, _ in _type_paths(joined)}
-            owner = next((sc + "." + owner for sc in _scopes_at(joined, pos) if sc + "." + owner in paths), owner)
+            owner = next((sc + "." + owner for sc in scopes if sc + "." + owner in paths), owner)
         v = re.fullmatch(r"([\w.]+\.\w+)", owner + "." + member)
-        found, value = _static_value(joined, *v.group(1).rsplit(".", 1))
-        if found:
-            v = re.fullmatch(r"([\w.]+\.\w+)", value or "")
+        if v:
+            found, value = _static_value(joined, *v.group(1).rsplit(".", 1))
+            if found:
+                # 값을 모르는 static이라도 선언 타입(`static var current: Failure`)은 안다. 다른 타입만 받는 catch는 받지 않는다
+                # (ai-agent-ios #1077, #1078 Damon 리뷰).
+                vt = None if value else _static_type(joined, *v.group(1).rsplit(".", 1))
+                v = re.fullmatch(r"([\w.]+\.\w+)", value or "")
     # `Failure.Stopped(2)`처럼 대문자 이름은 그 타입에 `case Stopped`로 선언했을 때만 case다. 선언이 없으면 안쪽 타입일 수 있어
     # 값을 모르는 것으로 본다 (ai-agent-ios #1077 Damon 리뷰 후속).
     if v and not _case_ref(joined, v.group(1), strict=not re.search(r"\.[a-z_]\w*$", v.group(1))):
@@ -231,23 +245,32 @@ def _receiving_clause(code, a, c, val, at=None):
             q = p[:w.start()].strip() if w else p
             args = re.search(r"\((.*)\)$", q, re.S)
             binds = not args or all(re.fullmatch(r"\s*(?:\w+\s*:\s*)?(?:(?:let|var)\s+\w+|_)?\s*", x) for x in _top_split(args.group(1)))
-            pats.append(re.sub(r"\(.*\)$", "", q, flags=re.S))
+            pat = re.sub(r"\(.*\)$", "", q, flags=re.S)
+            pats.append(real(pat) if re.fullmatch(r"[\w.]+\.\w+", pat) else pat)
             cond.append(bool(w) or not binds)
 
-        if v and cl.strip() and all(re.fullmatch(r"[\w.]+\.[a-z_]\w*", p) for p in pats):
+        # `catch Failure.Stopped(_)`처럼 대문자 이름도 그 타입에 `case Stopped`로 선언했으면 case 패턴이다
+        # (chat-ios #1891, uikit-ios #1535 Damon 리뷰).
+        if v and cl.strip() and all(re.fullmatch(r"[\w.]+\.[a-z_]\w*", p) or
+                                    re.fullmatch(r"[\w.]+\.[A-Z]\w*", p) and _case_ref(joined, p, strict=True) for p in pats):
             hit = [n for n, p in enumerate(pats) if p == v.group(1) or p.endswith("." + v.group(1)) or v.group(1).endswith("." + p)]
             if hit and not all(cond[n] for n in hit):
-                return maybe | {idx}
+                return (maybe | {idx}, True) if full else maybe | {idx}
             if hit:
                 maybe.add(idx)
+            continue
+        if not v and vt and cl.strip() and all(re.fullmatch(r"[\w.]+\.\w+", p) for p in pats) and \
+                not any(p.rsplit(".", 1)[0].split(".")[-1] == vt.split(".")[-1] for p in pats):
             continue
         # `catch is Other`, `catch let error as Other`는 Other 타입의 오류만 받는다. 던진 값이 이 파일의 `enum Failure` case이고
         # Other가 이 파일에 선언한 다른 구체 타입이면 받지 않는다. 프로토콜이나 모르는 타입은 지금처럼 받는다고 본다
         # (desk-ios #107 Damon 리뷰). where는 받는 범위를 좁히기만 하므로 떼고 타입을 비교한다. `catch is Other where enabled`도
         # Failure case를 받지 않는다 (desk-ios #107 Damon 리뷰).
         typ = re.fullmatch(r"\s*(?:is|(?:let|var)\s+\w+\s+as)\s+([\w.]+)\s*", pats[0]) if len(pats) == 1 else None
-        if v and typ and len(pats) == 1:
-            owner, other = v.group(1).rsplit(".", 1)[0].split(".")[-1], typ.group(1).split(".")[-1]
+        typ = re.fullmatch(r"([\w.]+)", real(typ.group(1))) if typ else None
+        known = v.group(1).rsplit(".", 1)[0] if v else vt
+        if known and typ and len(pats) == 1:
+            owner, other = known.split(".")[-1], typ.group(1).split(".")[-1]
             if owner != other and re.search(r"\benum\s+" + re.escape(owner) + r"\b", joined) and \
                     re.search(r"\b(?:enum|struct|class|actor)\s+" + re.escape(other) + r"\b", joined):
                 continue
@@ -255,10 +278,12 @@ def _receiving_clause(code, a, c, val, at=None):
         # `throw error`처럼 던진 값을 모르거나, 프로토콜이나 모르는 타입을 받는 catch는 받지 못할 수도 있어 그 뒤의 catch도
         # 치환한 뒤에 닿는다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078,
         # sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
-        same = v and typ and v.group(1).rsplit(".", 1)[0].split(".")[-1] == typ.group(1).split(".")[-1]
+        same = known and typ and known.split(".")[-1] == typ.group(1).split(".")[-1]
         if not any(cond) and (not cl.strip() or re.fullmatch(r"\s*(?:let|var)\s+\w+\s*", pats[0]) and len(pats) == 1 or same):
-            return maybe | {idx}
+            return (maybe | {idx}, True) if full else maybe | {idx}
         maybe.add(idx)
+    if full:
+        return (maybe, False) if maybe else None
     return maybe or None
 
 
@@ -332,7 +357,9 @@ def _scopes_at(joined, pos):
 
 
 def _real_type(joined, name, path):
-    """타입 path 안에 적힌 타입 이름 name을 실제 타입으로. `Self`는 path, `typealias Alias = Failure`의 Alias는 Failure다."""
+    """타입 path 안에 적힌 타입 이름 name을 실제 타입으로. `Self`는 path, `typealias Alias = Failure`의 Alias는 Failure다.
+    path 안에서 쓴 짧은 이름은 path를 감싼 타입부터 찾는다. `enum B { enum Failure { static let own = Failure.b } }`의
+    `Failure`는 맨 위의 Failure가 아니라 B.Failure다 (ai-agent-ios #1077 Damon 리뷰)."""
     head, _, tail = name.partition(".")
     if head == "Self":
         head = path
@@ -340,6 +367,11 @@ def _real_type(joined, name, path):
         m = re.search(r"\btypealias\s+" + re.escape(head) + r"\s*=\s*([\w.]+)", joined)
         if m:
             head = m.group(1)
+        elif path:
+            paths = {q for q, _ in _type_paths(joined)}
+            parts = path.split(".")
+            head = next((".".join(parts[:n]) + "." + head for n in range(len(parts), 0, -1)
+                         if ".".join(parts[:n]) + "." + head in paths), head)
     return head + ("." + tail if tail else "")
 
 
@@ -353,8 +385,36 @@ def _case_ref(joined, name, strict):
         return True
     types = _type_paths(joined)
     exact = any(path == m.group(1) for path, _ in types)
-    return any(re.search(r"\bcase\s+(?:[^\n;]*,\s*)?" + re.escape(m.group(2)) + r"\b", body)
+    # `case other(Int, Nested)`의 Nested는 연관값 타입이다. 괄호를 지운 뒤 쉼표로 나눈 이름만 case다 (ai-agent-ios #1077 Damon 리뷰).
+    return any(m.group(2) in _case_names(body)
                for path, body in types if path == m.group(1) or (not exact and path.endswith("." + m.group(1))))
+
+
+def _case_names(text):
+    """text에 `case a, b(Int, Nested)`로 선언한 case 이름들. 연관값 괄호와 `= 값`을 지운 뒤 쉼표로 나눈다."""
+    out = set()
+    for c in re.finditer(r"\bcase\s+([^\n;]+)", text):
+        s, prev = c.group(1), None
+        while s != prev:
+            s, prev = re.sub(r"\([^()]*\)", "", s), s
+        out |= {x.group(1) for x in re.finditer(r"(?:^|,)\s*(\w+)", re.sub(r"=[^,]*", "", s))}
+    return out
+
+
+def _static_type(joined, owner, member):
+    """타입 owner의 `static let|var member`를 모두 같은 구체 타입으로 선언했으면 그 타입, 아니면 None. `static var current: Failure`는
+    값은 몰라도 Failure다. `: Error`처럼 프로토콜로 선언했거나 선언 타입이 없는 것이 하나라도 있으면 None이다."""
+    types, out = _type_paths(joined), set()
+    exact = any(path == owner for path, _ in types)
+    for path, body in types:
+        if path != owner and (exact or not path.endswith("." + owner)):
+            continue
+        for x in re.finditer(r"\bstatic\s+(?:let|var)\s+" + re.escape(member) + r"\b\s*(?::\s*([\w.]+))?", body):
+            out.add(_real_type(joined, x.group(1), path) if x.group(1) else None)
+    if len(out) != 1 or None in out:
+        return None
+    t = out.pop()
+    return t if re.search(r"\b(?:enum|struct|class|actor)\s+" + re.escape(t.split(".")[-1]) + r"\b", joined) else None
 
 
 def _static_value(joined, owner, member, seen=()):
@@ -666,21 +726,28 @@ def _replace_then_old_range(path, text, lines, code):
                     # (uikit-ios #1535 Damon 리뷰).
                     # throw는 던진 값을 받는 catch가 있는 가장 안쪽 do로 간다. `throw E.a`를 `catch E.b`만 있는 do는 받지
                     # 못해 오류가 바깥으로 나가고, 받는 do가 함수 안에 없으면 return처럼 함수를 끝낸다 (desk-ios #107 Damon 리뷰).
-                    catcher = None
+                    catchers = []
                     if t == "throw":
                         val = re.match(r"throw\s+([\w.]+(?:\([^()]*\))?)", line[k:])
-                        catcher = next((x + (n,) for x in _enclosing_dos(code, j, k)
-                                        for n in [_receiving_clause(code, x[1], x[2], val.group(1) if val else None, (j, k))]
-                                        if n is not None), None)
-                    if catcher is not None and (catcher[1], catcher[2]) < (i, m.start()) and \
-                            _try_leaves(code, j, k, i, m.start()):
-                        # 치환한 뒤 던지면 조건 안의 throw라도 do의 catch는 치환한 뒤에 닿는다 (ai-agent-ios #1077 Damon 리뷰).
-                        # 모든 오류를 받는 안쪽 do나 저장한 클로저 안의 throw는 바깥 catch로 가지 않는다
-                        # (ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰). 던진 값을 받는 do가 치환한 뒤에 연 안쪽 do이면
-                        # (`do { throw E.a } catch E.a {}`) 오류는 그 catch에서 끝나 바깥 catch에 닿지 않는다
-                        # (ai-agent-ios #1077, #1078 Damon 리뷰). 던진 값을 받는 catch만 치환한 뒤에 닿는다
-                        # (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
-                        hits.setdefault((catcher[1], catcher[2]), set()).update(catcher[3])
+                        # 안쪽 do의 catch가 `catch Failure.a where flag`처럼 받지 못할 수도 있으면 오류는 바깥 do로 이어질 수 있다.
+                        # 반드시 받는 do가 나올 때까지 바깥 do의 catch도 치환한 뒤에 닿는다 (chat-ios #1891, uikit-ios #1535
+                        # Damon 리뷰).
+                        for x in _enclosing_dos(code, j, k):
+                            n = _receiving_clause(code, x[1], x[2], val.group(1) if val else None, (j, k), full=True)
+                            if n is not None:
+                                catchers.append(x + (n[0],))
+                                if n[1]:
+                                    break
+                    catcher = catchers[0] if catchers else None
+                    for cat in catchers:
+                        if (cat[1], cat[2]) < (i, m.start()) and _try_leaves(code, j, k, i, m.start()):
+                            # 치환한 뒤 던지면 조건 안의 throw라도 do의 catch는 치환한 뒤에 닿는다 (ai-agent-ios #1077 Damon 리뷰).
+                            # 모든 오류를 받는 안쪽 do나 저장한 클로저 안의 throw는 바깥 catch로 가지 않는다
+                            # (ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰). 던진 값을 받는 do가 치환한 뒤에 연 안쪽 do이면
+                            # (`do { throw E.a } catch E.a {}`) 오류는 그 catch에서 끝나 바깥 catch에 닿지 않는다
+                            # (ai-agent-ios #1077, #1078 Damon 리뷰). 던진 값을 받는 catch만 치환한 뒤에 닿는다
+                            # (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
+                            hits.setdefault((cat[1], cat[2]), set()).update(cat[3])
                     if depth <= floor:
                         n = catcher[0] if catcher is not None else None
                         if n is not None:
