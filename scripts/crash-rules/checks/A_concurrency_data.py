@@ -96,6 +96,10 @@ class Blocks:
             q = re.search(r"\b(\w+)\s*\??\.(?:a?sync|addOperation)\b[^{]*$", head)
             if not (q and q.group(1) in concurrent and not re.search(r"flags:\s*\.barrier", head)):
                 return "sync"
+        # 보호가 아닌 큐(global 큐, concurrent 큐의 일반 블록)로 넘긴 async 블록은 바깥 큐와 잠금 밖에서 돈다.
+        # Task.detached처럼 바깥 보호와 actor를 잇지 않는다 (ai-agent-ios #1078 Codex 리뷰).
+        if re.search(r"\.(?:async|asyncAfter)\b[^{]*$", head) and not re.search(r"\.sync\b", head):
+            return "async"
         if TYPE_OPEN.search(head) and not re.search(r"\bin\s*$", head):
             if re.search(r"@MainActor", head) or re.match(r"\s*@MainActor\s*$", prev):
                 return "type_main"
@@ -128,11 +132,11 @@ class Blocks:
             col = len(self.code[i])
         st = self.stack_at(i, col)
         # Task 안은 바깥 큐와 잠금이 지켜 주지 않는다. 가장 안쪽 Task 앞의 sync와 lock()은 보호로 치지 않는다.
-        # Task {}는 둘러싼 actor를 물려받고 Task.detached {}는 물려받지 않는다.
-        t = max((n for n, k in enumerate(st) if k in ("task", "task_detached")), default=-1)
+        # Task {}는 둘러싼 actor를 물려받고 Task.detached {}와 다른 큐로 넘긴 async 블록은 물려받지 않는다.
+        t = max((n for n, k in enumerate(st) if k in ("task", "task_detached", "async")), default=-1)
         if self.locked[i] and self.lock_depth[i] > t:
             return True
-        actor_from = t + 1 if t >= 0 and st[t] == "task_detached" else 0
+        actor_from = t + 1 if t >= 0 and st[t] in ("task_detached", "async") else 0
         # 함수에만 붙은 actor 표시는 보호로 치지 않는다. 그 함수가 고치는 필드를 actor 밖에서 읽을 수 있다(DeskTicket.update).
         return (any(k == "sync" for k in st[t + 1:])
                 or any(k in ("type_main", "type_actor") for k in st[actor_from:]))
@@ -141,7 +145,7 @@ class Blocks:
         return "init" in self.stack_at(i, col)
 
     def in_closure(self, i, col=0):
-        return any(k in ("closure", "task", "task_detached") for k in self.stack_at(i, col))
+        return any(k in ("closure", "task", "task_detached", "async") for k in self.stack_at(i, col))
 
     def depth(self, i):
         return len(self.start[i])

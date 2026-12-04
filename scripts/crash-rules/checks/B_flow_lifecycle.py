@@ -169,8 +169,10 @@ def _first_run(code, name, ej, ec, e, stored, seen=frozenset()):
                     continue
                 at = _first_run(code, x[0], x[3], x[4], e, [y for y in stored if y is not x], seen)
             else:
-                cp = re.match(r"\s*(?:(?:let|var)\s+)?([\w.]*\w)\s*(?::[^=]*)?=\s*$", before)
-                if cp and re.match(r"\s*(?:;|$)", after):
+                # `let a = { … }; let saved = a`나 `if ok { let b = a }`처럼 `;`, `{` 뒤의 복사도 문장 단위로 읽는다
+                # (ai-agent-ios #1078, distribution #151 Damon 리뷰).
+                cp = re.match(r"\s*(?:(?:let|var)\s+)?([\w.]*\w)\s*(?::[^=]*)?=\s*$", re.split(r"[;{]", before)[-1])
+                if cp and re.match(r"\s*(?:[;}]|$)", after):
                     alias = _qname(cp.group(1))
                     at = None if alias in seen else _first_run(code, alias, j, m.end(), e, stored, seen)
                 else:
@@ -210,16 +212,48 @@ def _open_before(code, j, c, b):
     return None
 
 
-_CONTROL_BRACE = re.compile(r"(?:^|[\s}(])(?:if|else|guard|for|while|repeat|do|switch|catch|defer)\b[^{}]*$")
+_CONTROL_BRACE = re.compile(r"(?:^|[\s}(])(?:if|else|guard|for|while|repeat|do|switch|catch|defer)\b(?!\s*:)[^{}]*$")
+
+
+def _drop_closures(text):
+    """짝이 맞는 `{ … }`를 지운다. 조건 안의 클로저(`first(where: { … })`)는 문장의 끝이 아니다."""
+    while re.search(r"\{[^{}]*\}", text):
+        text = re.sub(r"\{[^{}]*\}", " ", text)
+    return text
+
+
+def _brace_head(code, j, k):
+    """code[j][k]의 `{` 앞 문장. 다음 경우에 윗줄을 붙인다 (chat-ios #1891 Damon 리뷰).
+    - `{`만 있는 줄
+    - 닫히지 않은 `)`가 남은 줄(`}) {`처럼 조건 안 클로저가 여러 줄)
+    - 윗줄이 `&&`, `||`, `,`, `(`, `=`로 끝나거나 이 줄이 `&&`, `||`, `.`, `)`로 시작하는 여러 줄 조건
+    앞 문장의 `{`나 `}`를 만나면 멈춘다."""
+    head, n = code[j][:k], j
+    while n > 0 and j - n < 20:
+        flat = _drop_closures(head)
+        unclosed = flat.count(")") > flat.count("(")
+        if re.search(r"[{}]", flat) and not unclosed:
+            break
+        if not (unclosed or not flat.strip() or re.search(r"(&&|\|\||[,(=])\s*$", code[n - 1])
+                or re.match(r"\s*(&&|\|\||[.)])", flat)):
+            break
+        n -= 1
+        head = code[n] + "\n" + head
+    return re.split(r"[{};]", _drop_closures(head))[-1]
 
 
 def _is_closure_brace(code, j, k):
     """code[j][k]의 `{`가 클로저를 여는지. 제어문(if, guard, for, do 등)의 블록이 아니면 클로저로 본다.
-    `{`만 있는 줄은 윗줄을 머리로 읽는다."""
-    head = code[j][:k]
-    if not head.strip() and j > 0:
-        head = code[j - 1]
-    return not _CONTROL_BRACE.search(head)
+    제어문 머리에서도 닫히지 않은 `(` 안의 `{`는 인자로 넘긴 클로저다(`if xs.contains(where: { … })`).
+    `publisher(for:)`의 `for:`처럼 `:`가 붙은 말은 인자 이름표다 (auth-ios #234, distribution #151 Damon 리뷰)."""
+    head = _brace_head(code, j, k)
+    m = None
+    for m in re.finditer(r"(?:^|[\s}(])(?:if|else|guard|for|while|repeat|do|switch|catch|defer)\b(?!\s*:)", head):
+        pass
+    if m is None:
+        return True
+    rest = head[m.end():]
+    return rest.count("(") > rest.count(")")
 
 
 def _exits_scope(code, j, k, scope, kw="return", labeled=False):
@@ -237,7 +271,7 @@ def _exits_scope(code, j, k, scope, kw="return", labeled=False):
         if not head.strip() and o[0] > 0:
             head = code[o[0] - 1]
         # catch가 붙은 do 블록 안의 throw는 그 catch로 가서 블록을 빠져나가지 않는다 (ai-agent-ios #1077 Damon 리뷰).
-        if kw == "throw" and re.search(r"(?:^|[\s}])do\s*$", head):
+        if kw in ("throw", "try") and re.search(r"(?:^|[\s}])do\s*$", head):
             c = _close_of(code, o[0], o[1], len(code) - 1)
             nxt = (code[c[0]][c[1] + 1:] + " " + (code[c[0] + 1] if c and c[0] + 1 < len(code) else "")) if c else ""
             if re.match(r"\s*catch\b", nxt):
@@ -266,7 +300,8 @@ def _defer_runs(code, b, e):
                 continue
             run = end
             for jj in range(body[0], end[0] + 1):
-                for x in re.finditer(r"\b(return|throw|break|continue)\b([ \t]+\w+)?", code[jj]):
+                # 밖으로 던지는 `try`도 블록을 끝낼 수 있다. `try?`와 `try!`는 던지지 않는다 (auth-ios #234 Damon 리뷰).
+                for x in re.finditer(r"\b(return|throw|break|continue|try(?![?!]))\b([ \t]+\w+)?", code[jj]):
                     labeled = x.group(1) in ("break", "continue") and bool(x.group(2))
                     if (jj, x.start()) > body and (jj, x.start()) < run and _exits_scope(
                             code, jj, x.start(), scope, x.group(1), labeled):
@@ -282,6 +317,14 @@ def _reaches(code, en, at, b, e):
     """en 자리의 enter가 at까지 이어지는지. en을 감싼 가장 안쪽 블록이 at보다 먼저 닫히면 조건이나 반복 안의 enter라
     at에서는 지나지 않았을 수 있다."""
     o = _open_before(code, en[0], en[1], b)
+    # do 블록은 조건 없이 돈다. 블록 안에서 enter 앞에 던지는 코드가 없으면 바깥 블록으로 이어서 본다
+    # (ai-agent-ios #1077 Codex 리뷰).
+    while o is not None and re.search(r"(?:^|[\s}])do\s*$", code[o[0]][:o[1]] or (code[o[0] - 1] if o[0] else "")):
+        between = "\n".join([code[o[0]][o[1] + 1:]] + code[o[0] + 1:en[0]] + [code[en[0]][:en[1]]]) if en[0] > o[0] \
+            else code[o[0]][o[1] + 1:en[1]]
+        if re.search(r"\btry(?![?!])|\bthrow\b", between):
+            break
+        o = _open_before(code, o[0], o[1], b)
     if o is None:
         return True
     c = _close_of(code, o[0], o[1], e)
