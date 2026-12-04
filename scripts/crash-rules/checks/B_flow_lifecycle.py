@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # 묶음 B: 콜백 두 번 호출(twice), 교착과 메인 멈춤(lock), 해제 중인 객체 사용(teardown).
-import os, re
+import ast, os, re
 
 # 제외 경로는 scan.py 기본값(테스트, repo 맨 위 샘플과 도구 폴더, 생성 코드)을 그대로 쓴다.
 
@@ -333,11 +333,15 @@ def _is_value_of(code, thrown, name):
         # 것만 그 타입의 값이다 (sendbird/ios-toolbox #26, ai-agent-ios #1077, #1078 Kai 리뷰). static 멤버라도 그 타입의 값을
         # 담으면(`static let example = name()`) 그 타입의 값이다 (ai-agent-ios #1077 Codex 리뷰). repo에 선언이 없으면(다른
         # 모듈의 타입) 지금처럼 그 타입의 값으로 본다.
-        found = _type_members(name.split(".")[-1])
-        if found and found[0]:
-            if m.group(1) in found[2]:
-                return m.group(1) in found[3]
-            return m.group(1) in found[1]
+        # `A.Failure`처럼 경로를 적었으면 그 경로의 선언과 extension만 본다. 다른 파일의 `B.Failure`에 같은 이름의 static 멤버가
+        # 있어도 섞지 않는다. 경로가 없어 같은 이름의 타입이 여럿이면, 어느 한 곳의 case나 그 타입의 값을 담는 멤버이면 받는다고
+        # 본다 (ai-agent-ios #1078 Damon 리뷰).
+        ents = _type_entries(name.split(".")[-1])
+        if ents and "." in name:
+            ents = [e for e in ents if e[0] == name or e[0].endswith("." + name)] or ents
+        if ents and any(e[1] for e in ents):
+            member = m.group(1)
+            return any(member in e[2] or member in e[4] for e in ents)
         return True
     short = name.split(".")[-1]
     return m.group(1) in _enum_cases(code, name) or any(
@@ -348,16 +352,36 @@ def _is_value_of(code, thrown, name):
 def _own_statics(block, name):
     """block에 선언한 static 멤버 중 name 타입의 값을 담는 것들의 이름. `static let a = name(…)`, `= name.b`,
     `static let a: name = …`, `static func a(…) -> name`처럼 선언 타입이나 초기값이 name(또는 Self)인 것만 고른다.
-    `static let wrapped: Error = Other.a`는 다른 오류를 담을 수 있어 고르지 않는다."""
+    `static let wrapped: Error = Other.a`는 다른 오류를 담을 수 있어 고르지 않고, 그것을 가리키는 `= name.wrapped`도 고르지 않는다. `Self.Nested()`, `name.Nested()`,
+    `-> name.Nested`처럼 대문자로 시작하는 안쪽 타입은 다른 오류 타입이라 고르지 않는다 (ai-agent-ios #1077 Codex, Damon 리뷰)."""
     t = r"(?:" + re.escape(name) + r"|Self)"
-    out = set()
+    out, refs = set(), {}
+    declared = set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", block))
     for x in re.finditer(r"\bstatic\s+(?:let|var)\s+(\w+)\s*(?::\s*([\w.]+)\s*)?(?:=\s*([^\n]*))?", block):
         typ, init = x.group(2), (x.group(3) or "").strip()
-        if (re.fullmatch(r"(?:\w+\.)*" + t, typ) if typ else re.match(t + r"\s*(?:\(|\.\w+)", init)):
+        if typ:
+            if re.fullmatch(r"(?:\w+\.)*" + t, typ):
+                out.add(x.group(1))
+        elif re.match(t + r"\s*\(", init):
             out.add(x.group(1))
-    for x in re.finditer(r"\bstatic\s+func\s+(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?:throws\s*)?->\s*(?:\w+\.)*" + t + r"\b(?!\s*[?!])",
+        else:
+            ref = re.match(t + r"\s*\.\s*([a-z_]\w*)\b(?!\s*\.\s*[A-Z])", init)
+            if ref:
+                refs[x.group(1)] = ref.group(1)
+    for x in re.finditer(r"\bstatic\s+func\s+(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?:throws\s*)?->\s*(?:\w+\.)*" + t + r"\b(?![.\w])(?!\s*[?!])",
                          block):
         out.add(x.group(1))
+    # `static let forwarded = Failure.foreign`처럼 같은 타입의 다른 멤버를 가리키면 그 멤버가 담은 값이다. 가리키는 멤버가 이 블록의
+    # static이면 그 static이 name 타입의 값일 때만 고른다. `foreign: Error = Other.a`를 가리키면 다른 오류다. 이 블록에 없는
+    # 멤버(enum case나 다른 곳의 선언)는 지금처럼 name의 값으로 본다
+    # (chat-ios #1891, auth-ios #234, uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
+    grew = True
+    while grew:
+        grew = False
+        for a, b in refs.items():
+            if a not in out and (b in out or b not in declared):
+                out.add(a)
+                grew = True
     return out
 
 
@@ -366,14 +390,33 @@ _REPO = {"root": None}
 _REPO_FILES, _TYPE_MEMBERS = {}, {}
 
 
+def _lookup_skip():
+    """scan.py가 검사하지 않는 경로의 정규식(DEFAULT_SKIP, ROOT_SKIP, GENERATED_SKIP). 타입 선언을 찾을 때도 이 경로는 읽지 않아,
+    테스트 타깃에 있는 같은 이름의 fixture가 제품 코드의 `catch is` 판단을 바꾸지 않게 한다 (uikit-ios #1535 Kai 리뷰). 목록을 두 곳에
+    두지 않도록 옆의 scan.py에서 읽는다. 읽지 못하면 아무 경로도 빼지 않는다."""
+    if "skip" not in _REPO:
+        pats = []
+        try:
+            src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scan.py"), encoding="utf-8").read()
+            for n in ("DEFAULT_SKIP", "ROOT_SKIP", "GENERATED_SKIP"):
+                m = re.search(r"^" + n + r"\s*=\s*(r\"[^\"\n]*\")\s*$", src, re.M)
+                if m:
+                    pats.append(ast.literal_eval(m.group(1)))
+        except OSError:
+            pass
+        _REPO["skip"] = re.compile("|".join(pats)) if pats else None
+    return _REPO["skip"]
+
+
 def _repo_swift(root):
-    """root 아래 Swift 파일 내용들. 루트마다 한 번만 읽는다."""
+    """root 아래 Swift 파일 내용들. scan.py가 검사하지 않는 경로는 빼고, 루트마다 한 번만 읽는다."""
     if root not in _REPO_FILES:
-        out = []
+        out, skip = [], _lookup_skip()
         for d, dirs, files in os.walk(root):
             dirs[:] = sorted(x for x in dirs if not x.startswith("."))
             for f in sorted(files):
-                if f.endswith(".swift"):
+                rel = os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
+                if f.endswith(".swift") and not (skip and skip.search(rel)):
                     try:
                         out.append(open(os.path.join(d, f), encoding="utf-8", errors="ignore").read())
                     except OSError:
@@ -382,28 +425,48 @@ def _repo_swift(root):
     return _REPO_FILES[root]
 
 
-def _type_members(name):
-    """repo의 Swift 파일에서 타입 name의 (선언이 있는지, enum case 이름들, 타입 본문과 extension의 static 멤버 이름들,
-    그중 name 타입의 값을 담는 static 멤버 이름들).
-    repo 루트를 모르면 None."""
+_TYPE_HEAD = re.compile(r"\b(enum|struct|class|actor|extension)\s+((?:\w+\.)*\w+)\b[^{};]*\{")
+
+
+def _type_entries(name):
+    """repo의 Swift 파일에서 짧은 이름이 name인 타입의 선언과 extension 블록마다 (전체 경로, 선언인지, enum case 이름들,
+    static 멤버 이름들, 그중 name 타입의 값을 담는 static 멤버 이름들). 전체 경로는 감싼 타입 이름을 이어 붙인 것이다
+    (`enum A { enum Failure … }`는 `A.Failure`, `extension B.Failure`는 `B.Failure`). repo 루트를 모르면 None."""
     root = _REPO["root"]
     if not root:
         return None
     if (root, name) not in _TYPE_MEMBERS:
-        found, cases, statics, own = False, set(), set(), set()
-        decl = re.compile(r"\b(?:enum|struct|class|actor)\s+" + re.escape(name) + r"\b")
+        out = []
         for text in _repo_swift(root):
             if name not in text:
                 continue
             code = re.sub(r"//[^\n]*|/\*.*?\*/", lambda x: re.sub(r"[^\n]", " ", x.group(0)), text, flags=re.S).split("\n")
             joined = "\n".join(code)
-            if decl.search(joined):
-                found = True
-                cases |= _enum_cases(code, name)
-            for block in _extension_blocks(joined, name, "extension|enum|struct|class|actor"):
-                statics |= set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", block))
-                own |= _own_statics(block, name)
-        _TYPE_MEMBERS[(root, name)] = (found, cases, statics, own)
+            heads = []
+            for x in _TYPE_HEAD.finditer(joined):
+                depth, p = 1, x.end()
+                while p < len(joined) and depth:
+                    depth += joined[p] == "{"
+                    depth -= joined[p] == "}"
+                    p += 1
+                heads.append((x.start(), x.end(), p, x.group(1), x.group(2)))
+            for start, body, end, kind, written in heads:
+                if written.split(".")[-1] != name:
+                    continue
+                outer = [h[4] for h in heads if h[1] <= start and end <= h[2]]
+                block = joined[body:end - 1]
+                flat, depth = [], 0
+                for ch in block:
+                    depth += ch == "{"
+                    flat.append(ch if depth == 0 or ch == "\n" else " ")
+                    depth -= ch == "}"
+                cases = set()
+                if kind == "enum":
+                    for c in re.finditer(r"\bcase\s+([^\n;]+)", "".join(flat)):
+                        cases |= {y.group(1) for y in re.finditer(r"(?:^|,)\s*(\w+)", re.sub(r"\([^()]*\)|=[^,]*", "", c.group(1)))}
+                out.append((".".join(outer + [written]), kind != "extension", cases,
+                            set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", block)), _own_statics(block, name)))
+        _TYPE_MEMBERS[(root, name)] = out
     return _TYPE_MEMBERS[(root, name)]
 
 
@@ -713,7 +776,7 @@ def _reaches(code, en, at, b, e, ok=None):
 
 # DispatchGroup 에서 enter 보다 먼저 나오는 leave (조기 종료 분기에서 enter 없이 leave)
 def _check_leave_before_enter(path, text, lines, code, root=None):
-    # 다른 파일의 타입 선언은 root 아래에서 찾는다(_type_members). 이 규칙을 도는 동안만 쓴다.
+    # 다른 파일의 타입 선언은 root 아래에서 찾는다(_type_entries). 이 규칙을 도는 동안만 쓴다.
     _REPO["root"] = root
     try:
         return list(_leave_before_enter(code))

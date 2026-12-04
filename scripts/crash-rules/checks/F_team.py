@@ -161,11 +161,18 @@ def _catch_clauses(code, a, c):
             line, off = line + 1, 0
         if line >= len(code):
             return
-        m = re.match(r"\s*catch\b([^{]*)\{", code[line][off:])
+        # `} catch` 다음 줄에 `{`를 두거나 패턴을 여러 줄로 써도 같은 catch다. `{`가 나올 때까지 세 줄까지 이어 읽는다
+        # (auth-ios #234 Damon 리뷰).
+        hdr, x = code[line][off:], line
+        while "{" not in hdr and re.match(r"\s*catch\b", hdr) and x + 1 < len(code) and x - line < 3:
+            x += 1
+            hdr += "\n" + code[x]
+        m = re.match(r"\s*catch\b([^{]*)\{", hdr)
         if not m:
             return
         yield m.group(1)
-        a, c = line, off + m.end() - 1
+        k = m.end() - 1 - hdr.rfind("\n", 0, m.end() - 1) - 1 if x > line else off + m.end() - 1
+        a, c = x, k
 
 
 def _do_catches_all(code, a, c):
@@ -194,6 +201,16 @@ def _do_receives(code, a, c, val):
             if any(p == v.group(1) or p.endswith("." + v.group(1)) or v.group(1).endswith("." + p) for p in pats):
                 return True
             continue
+        # `catch is Other`, `catch let error as Other`는 Other 타입의 오류만 받는다. 던진 값이 이 파일의 `enum Failure` case이고
+        # Other가 이 파일에 선언한 다른 구체 타입이면 받지 않는다. 프로토콜이나 모르는 타입, where가 붙은 catch는 지금처럼 받는다고
+        # 본다 (desk-ios #107 Damon 리뷰).
+        typ = re.fullmatch(r"\s*(?:is|(?:let|var)\s+\w+\s+as)\s+([\w.]+)\s*", cl)
+        if v and typ and len(pats) == 1:
+            owner, other = v.group(1).rsplit(".", 1)[0].split(".")[-1], typ.group(1).split(".")[-1]
+            joined = "\n".join(code)
+            if owner != other and re.search(r"\benum\s+" + re.escape(owner) + r"\b", joined) and \
+                    re.search(r"\b(?:enum|struct|class|actor)\s+" + re.escape(other) + r"\b", joined):
+                continue
         return True
     return False
 
@@ -254,14 +271,22 @@ def _rebinds(code, a, j, k, name, target=None):
                     continue
                 # 클로저 머리는 `{` 다음 줄의 `alias in`이나 여러 줄로 쓴 캡처 목록 `[` / `alias = other` / `] _ in`일 수 있다.
                 # `{` 뒤가 비었거나 캡처 목록이 닫히지 않았으면 다음 줄을 이어 읽는다 (chat-ios #1891, uikit-ios #1535 Codex 리뷰).
+                # 캡처 목록이나 괄호 매개변수가 닫힐 때까지, 그리고 다음 줄로 뗀 `in`까지 읽는다. 머리는 `in`에서 끝나므로 줄 수로
+                # 자르지 않는다 (chat-ios #1891, auth-ios #234, uikit-ios #1535 Damon 리뷰).
                 hdr, x = code[b][c + 1:], b
-                while x + 1 < len(code) and x - b < 3 and (not hdr.strip() or hdr.count("[") > hdr.count("]")):
+                while x + 1 < len(code) and x - b < 12 and (
+                        not hdr.strip() or hdr.count("[") > hdr.count("]") or hdr.count("(") > hdr.count(")") or
+                        (re.match(r"\s*in\b", code[x + 1]) and not re.search(r"\bin\b", hdr) and
+                         re.fullmatch(r"\s*(?:\[[^\]]*\])?[\w\s,:?!.()\[\]<>]*", hdr))):
                     x += 1
                     hdr += " " + code[x]
                 cl = re.match(r"\s*(\[[^\]]*\])?\s*(\(?[\w\s,:?!.\[\]<>]*\)?)\s*(?:async\s*)?(?:throws\s*)?(?:->\s*[\w?.]+\s*)?\bin\b",
                               hdr)
                 cap = re.search(r"\b" + n + r"\s*=\s*([^,\]]*)", (cl.group(1) or "") if cl else "")
-                if cl and ((cap and re.sub(r"^self\.", "", cap.group(1).strip()) not in same) or
+                # `[alias = self.alias]`는 지역 alias가 가린 같은 이름의 프로퍼티를 묶는다. 다른 객체다
+                # (sendbird-ios-distribution #151 Damon 리뷰).
+                v = cap.group(1).strip() if cap else ""
+                if cl and ((cap and (v == "self." + name or re.sub(r"^self\.", "", v) not in same)) or
                            re.search(r"\b" + n + r"\b", cl.group(2))):
                     return True
                 head = _block_head(code, b, c)
@@ -392,10 +417,13 @@ def _replace_then_old_range(path, text, lines, code):
                         val = re.match(r"throw\s+([\w.]+(?:\([^()]*\))?)", line[k:])
                         catcher = next((x for x in _enclosing_dos(code, j, k)
                                      if _do_receives(code, x[1], x[2], val.group(1) if val else None)), None)
-                    if catcher is not None and _try_leaves(code, j, k, i, m.start()):
+                    if catcher is not None and (catcher[1], catcher[2]) < (i, m.start()) and \
+                            _try_leaves(code, j, k, i, m.start()):
                         # 치환한 뒤 던지면 조건 안의 throw라도 do의 catch는 치환한 뒤에 닿는다 (ai-agent-ios #1077 Damon 리뷰).
                         # 모든 오류를 받는 안쪽 do나 저장한 클로저 안의 throw는 바깥 catch로 가지 않는다
-                        # (ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰).
+                        # (ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰). 던진 값을 받는 do가 치환한 뒤에 연 안쪽 do이면
+                        # (`do { throw E.a } catch E.a {}`) 오류는 그 catch에서 끝나 바깥 catch에 닿지 않는다
+                        # (ai-agent-ios #1077, #1078 Damon 리뷰).
                         tried = True
                     if depth <= floor:
                         n = catcher[0] if catcher is not None else None

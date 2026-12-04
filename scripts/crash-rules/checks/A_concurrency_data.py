@@ -147,14 +147,25 @@ class Blocks:
         if not fn or not self.queue_names:
             return set()
         _, fl, fc = fn[-1]
-        k = fl
-        # 선언이 몇 줄이든 func, init 머리까지 올라간다. 앞 블록의 중괄호에 닿으면 멈춘다 (auth-ios #234, ai-agent-ios #1077
-        # Kai 리뷰와 같은 모양: 매개변수를 한 줄에 하나씩 쓰면 15줄 창 밖의 첫 매개변수를 놓쳤다).
-        while k > 0 and not re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(", self.code[k]) \
-                and not re.search(r"[{}]", self.code[k - 1]):
-            k -= 1
-        sig = "\n".join(self.code[k:fl] + [self.code[fl][:fc]])
         fo, at = self.offsets[fl] + fc, self.offsets[i] + c
+        # 선언이 몇 줄이든 func, init 머리까지 올라간다 (auth-ios #234, ai-agent-ios #1077 Kai 리뷰와 같은 모양: 매개변수를
+        # 한 줄에 하나씩 쓰면 15줄 창 밖의 첫 매개변수를 놓쳤다). 괄호 짝을 세며 올라가므로 매개변수의 기본값 클로저
+        # (`completion: () -> Void = {}`)의 중괄호에서 멈추지 않는다. 짝이 맞지 않는 `{`나 `}`에 닿으면 앞 블록이다
+        # (ai-agent-ios #1077 Damon 리뷰).
+        depth, p, sp = 0, fo, self.offsets[fl]
+        while p > 0:
+            p -= 1
+            ch = self.joined[p]
+            if ch in ")]}":
+                depth += 1
+            elif ch in "([{":
+                if not depth:
+                    break
+                depth -= 1
+            elif not depth and re.match(r"(?:func|init)\b", self.joined[p:p + 5]) and not re.match(r"[\w.]", self.joined[p - 1]):
+                sp = p
+                break
+        sig = self.joined[sp:fo]
         out = set()
         for n in self.queue_names:
             if re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(n) + r"\s*:", sig):
@@ -188,8 +199,24 @@ class Blocks:
                     return False          # 블록이나 배열 안이다
         else:
             return False
-        head = self.joined[max(0, p - 300):p + 1]
-        return bool(re.search(r"\b(?:func\s+[^\s(<]+|init\s*[?!]?|subscript)\s*(?:<[^>]*>)?\s*\($", head))
+        # `(` 앞의 generic 절 `<T: P0 & … & P54>`은 꺾쇠 짝을 세며 건너뛴다. 절이 길어도 선언 머리를 찾는다
+        # (ai-agent-ios #1077 Kai 리뷰).
+        k = p
+        while k > 0 and self.joined[k - 1] in " \t\n":
+            k -= 1
+        if k > 0 and self.joined[k - 1] == ">":
+            angle = 0
+            while k > 0:
+                k -= 1
+                ch = self.joined[k]
+                angle += ch == ">"
+                angle -= ch == "<"
+                if angle == 0:
+                    break
+            else:
+                return False
+        head = self.joined[max(0, k - 300):k]
+        return bool(re.search(r"\b(?:func\s+[^\s(<]+|init\s*[?!]?|subscript)\s*$", head))
 
     def _decl_scope(self, start, end):
         """joined의 start에 있는 let, var 선언이 유효한 블록 (여는 자리, 닫는 자리). `if let a = …`, `while let`처럼 조건의

@@ -48,8 +48,24 @@ def _db_close_keeps_pointer(path, text, lines, code):
         # `[^{]*?`로 조건의 앞부분을 건너뛴다 (ai-agent-ios #1078 Damon 리뷰). 오른쪽이 `openTemporary()`처럼 호출이거나
         # 멤버 접근이면 저장 프로퍼티를 꺼낸 것이 아니다 (ai-agent-ios #1077 Codex 리뷰).
         cond = r"\b(?:guard|if|while)\b(?:[^{]*?[\s,])?"
-        bind = re.search(cond + r"(?:let|var)\s+" + re.escape(arg) + r"\s*=\s*(self\.)?(\w+)\b(?!\s*[(.\[])",
-                         "\n".join(body))
+        # 닫는 자리에서 유효한 binding만 따른다. 닫기 전에 끝난 `if let`, `while let` 블록의 binding은 그 블록 안에서만 쓰이고,
+        # 그 뒤의 `guard let database = self.database`처럼 나중 binding이 이름을 다시 묶는다 (auth-ios #234 Damon 리뷰).
+        text_body = "\n".join(body)
+        at = sum(len(x) + 1 for x in body[:i - f[0]]) + m.start()
+        bind = None
+        for b in re.finditer(cond + r"(?:let|var)\s+" + re.escape(arg) + r"\s*=\s*(self\.)?(\w+)\b(?!\s*[(.\[])", text_body):
+            if b.start() >= at:
+                break
+            if not b.group(0).startswith("guard"):
+                o, depth, end = text_body.find("{", b.end()), 0, len(text_body)
+                for q in range(o, len(text_body)) if o >= 0 else ():
+                    depth += {"{": 1, "}": -1}.get(text_body[q], 0)
+                    if depth == 0:
+                        end = q
+                        break
+                if at > end:
+                    continue
+            bind = b
         # `func closeTemporary(_ database: OpaquePointer)`처럼 인자가 같은 이름이면 `self.` 없이 쓴 이름은 인자다.
         # 저장 프로퍼티는 닫히지 않는다 (ai-agent-ios #1078 Codex 리뷰). 다만 `let database = self.database`로 꺼냈으면 그 이름은
         # 저장 핸들이다 (chat-ios #1891 Damon 리뷰).
@@ -63,12 +79,17 @@ def _db_close_keeps_pointer(path, text, lines, code):
             continue
         # 축약 binding(guard let database else, if let database {)은 바깥의 같은 이름을 꺼낸 것이라 지역 선언이 아니다
         own = re.sub("(" + cond + r")(?:let|var)\s+" + re.escape(arg) + r"\s*(?=else\b|\{|,)", r"\1", "\n".join(body))
-        if bind:
+        # `sqlite3_close(self.db)`는 앞에서 `if let db = handle`처럼 같은 이름을 꺼냈어도 저장 프로퍼티 db를 닫는다. 그 프로퍼티를
+        # 비우는지 본다 (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰).
+        stored = re.search(r"^\s*(?:(?:private|fileprivate|internal|public|package)(?:\(set\))?\s+)*var\s+" + re.escape(arg) + r"\b",
+                           "\n".join(code), re.M)
+        if "self." in m.group(0) and stored:
+            prop = arg
+        elif bind:
             prop = bind.group(2)
         elif re.search(r"\b(?:let|var)\s+" + re.escape(arg) + r"\b", own):
             continue                     # 함수 안에서 만든 지역 포인터 (열기 실패 경로)
-        elif re.search(r"^\s*(?:(?:private|fileprivate|internal|public|package)(?:\(set\))?\s+)*var\s+" + re.escape(arg) + r"\b",
-                       "\n".join(code), re.M):
+        elif stored:
             prop = arg
         if not prop:
             continue
