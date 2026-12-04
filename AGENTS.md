@@ -82,7 +82,7 @@ These three frameworks were static until 2026-09-22. Static meant `SendbirdAIAge
 Dynamic linkage removes that warning. It also removes Core's self-containment, and that couples the two channels:
 
 - `SendbirdAIAgentCore.framework` now carries `LC_LOAD_DYLIB @rpath/<Name>.framework/<Name>` for all three. Anything that ships Core must also ship those three frameworks **as dynamic frameworks**. A CocoaPods consumer who drops `use_frameworks!` or sets `use_frameworks! :linkage => :static` builds the leaf pods as static libraries, so those dylibs are absent from the bundle and the app dies at launch with `dyld: Library not loaded: @rpath/SendbirdMarkdownUI.framework/SendbirdMarkdownUI`. The resilience flag below does not prevent this; it is a separate failure.
-- `SendbirdAIAgentCore.podspec` declares only the template renderer pod (`MessageTemplateRenderer`; `SendbirdUIMessageTemplate` up to 1.24.4) and `SendbirdChatSDK`; the three leaf pods are pulled in by `SendbirdAIAgentMessenger` alone. Before a `SendbirdAIAgentCore` podspec version points at a dynamic Core, that podspec has to declare the leaf pods itself, or a `pod 'SendbirdAIAgentCore'`-only Podfile installs a Core whose dylibs are missing.
+- `SendbirdAIAgentCore.podspec` declares the template renderer pod (`MessageTemplateRenderer` from the next release; `SendbirdUIMessageTemplate` up to 1.24.4), `SendbirdChatSDK`, and from 1.23.2 the three leaf pods (`SendbirdMarkdownUI ~> 1.1.2`, `SendbirdNetworkImage 1.0.2`, `SendbirdSplash 1.0.1` in 1.24.4). A `pod 'SendbirdAIAgentCore'`-only Podfile therefore installs the dylibs Core links. Any later Core podspec has to keep declaring them.
 - The CocoaPods channel serves the *same* `SendbirdAIAgentCore.xcframework`, and its leaf pods build from `Sources/`. Core is compiled against a **library-evolution** build of those modules, so the pods must be built the same way. **Before publishing a `SendbirdAIAgentCore` podspec version that points at a Core built this way**, every leaf podspec must set `BUILD_LIBRARY_FOR_DISTRIBUTION = YES` in `pod_target_xcconfig`, in a new published version, with `SendbirdAIAgentMessenger`'s pins moved to it. Without that the app dies at launch: `dyld: Symbol not found: …ImageProviderP04makeD03url…Tq` — a protocol method descriptor that only a resilient build emits. Reproduced on a simulator on 2026-09-22; the flag fixes it.
 
   State of the CocoaPods channel (checked with `otool -L` on each `delight-ai-agent-core-ios` release zip):
@@ -118,7 +118,7 @@ These coupling rules are enforced by `s.dependency` lines, not by tooling — re
 - `SendbirdAIAgentMessenger` → `SendbirdAIAgentCore` is pinned **exactly** (`'1.13.0'`). Bump together.
 - `SendbirdAIAgentMessenger` → `SendbirdMarkdownUI` is `~> 1.1.0`, `SendbirdSplash` is `'1.0.0'` exact, `SendbirdNetworkImage` is `'1.0.0'` exact. Bumping any of these requires re-evaluating the Messenger pin.
 - `SendbirdMarkdownUI` → `SendbirdNetworkImage` is `~> 1.0`.
-- `SendbirdAIAgentCore` depends on the **public CocoaPods trunk** pods `MessageTemplateRenderer` (`>= 1.0.0, < 2.0`; `SendbirdUIMessageTemplate` `< 4.0` up to 1.24.4) and `SendbirdChatSDK` (`>= 4.39.2, < 5.0`). Releasing a new Core version means re-checking those ranges against current trunk releases.
+- `SendbirdAIAgentCore` depends on the **public CocoaPods trunk** pods `MessageTemplateRenderer` (`>= 1.0.0, < 2.0`; `SendbirdUIMessageTemplate` `< 4.0` up to 1.24.4) and `SendbirdChatSDK` (`>= 4.39.15, < 5.0` in 1.24.4). Releasing a new Core version means re-checking those ranges against current trunk releases.
 
 ## SendbirdAIAgentCore: XCFramework download
 
@@ -164,9 +164,13 @@ These coupling rules are enforced by `s.dependency` lines, not by tooling — re
 - Released `sendbird-uikit-ios-spm` 3.36.5 and older also declare a `SendbirdUIMessageTemplate` product. An app that resolves one of them together with 1.0.5 or later of this package fails with "multiple packages declare products with a conflicting name". This is accepted:
     - It stops at package resolution. A shipped app never breaks at run time.
     - The new UIKit, SwiftUI and SendbirdAIAgentCore ship on the same day, and the new `sendbird-uikit-ios-spm` drops that product. Apps that update all of them resolve.
-    - Apps that do not update are not affected. SendbirdAIAgentCore 1.24.4 and older pin this package with `exact:` at 1.0.4 or lower, and released UIKit and SwiftUI packages do not depend on this package.
+    - An app target that names the `sendbird-uikit-ios-spm` `SendbirdUIMessageTemplate` product directly stops with "product not found" even after updating. It has to take the `SendbirdUIMessageTemplate` product from this package instead.
+    - Apps that use SendbirdAIAgentCore without UIKit or SwiftUI and do not update are not affected. Core 1.22.0 to 1.24.4 pin this package with `exact:` 1.0.0 to 1.0.4, 0.10.2 to 1.21.0 take `from:` 0.10.x (below 1.0.0), and 0.10.1 and older do not depend on it.
+    - Other accepted breaks:
+        - SwiftUI 1.2.4 takes `sendbird-uikit-ios-spm` `from: "3.36.5"` and uses its `SendbirdUIMessageTemplate` product. A package update moves it to the new 3.x `sendbird-uikit-ios-spm`, which has no such product, so the app stops with "product not found" even if it keeps SwiftUI 1.2.4.
+        - The new UIKit with SendbirdAIAgentCore 1.24.4 or older: Core pins this package at 1.0.4 or lower and the new UIKit needs 1.0.5 or later, so resolution fails.
 - The `SendbirdUIMessageTemplate` pod stops at 3.36.5. Released UIKit podspecs accept `>= 3.36.5`, so a renderer under that pod name would crash apps that use released UIKit binaries.
-- The iOS floor in `Package.swift` is 13. `sendbird-uikit-ios-spm` declares iOS 13 and depends on this package, and SwiftPM refuses a dependency that needs a newer iOS. The renderer release lowers it if it is higher.
+- The iOS floor in `Package.swift` is 13. The new `sendbird-uikit-ios-spm` declares iOS 13 and depends on this package, and SwiftPM refuses a dependency that needs a newer iOS. The renderer release lowers it if it is higher.
 - A package version cut by message-template-ios carries copies of the previous version's `SendbirdMarkdownUI`, `SendbirdNetworkImage` and `Splash` zips. ai-agent-ios release CI downloads them from the `DISTRIBUTION_PACKAGE_VERSION` release and reuses an existing tag.
 - The `<Module>-v<version>` releases only host zips. Published zips are immutable because SwiftPM checksums and podspec sha1 values point at them; fix a bad build with a new version.
 - `update_binary_target` in ai-agent-ios `scripts/update_versions_public_repo.sh` matches each zip by file name, so it leaves the `MessageTemplateRenderer` entry alone.
