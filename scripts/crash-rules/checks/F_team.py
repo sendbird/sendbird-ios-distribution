@@ -161,10 +161,10 @@ def _catch_clauses(code, a, c):
             line, off = line + 1, 0
         if line >= len(code):
             return
-        # `} catch` 다음 줄에 `{`를 두거나 패턴을 여러 줄로 써도 같은 catch다. `{`가 나올 때까지 세 줄까지 이어 읽는다
-        # (auth-ios #234 Damon 리뷰).
+        # `} catch` 다음 줄에 `{`를 두거나 패턴을 여러 줄로 써도 같은 catch다. 줄 수로 자르지 않고 `{`가 나올 때까지 이어 읽는다.
+        # catch 패턴에는 `}`가 없으므로 `}`를 만나면 멈춘다 (auth-ios #234 Damon 리뷰).
         hdr, x = code[line][off:], line
-        while "{" not in hdr and re.match(r"\s*catch\b", hdr) and x + 1 < len(code) and x - line < 3:
+        while "{" not in hdr and re.match(r"\s*catch\b", hdr) and x + 1 < len(code) and "}" not in code[x + 1]:
             x += 1
             hdr += "\n" + code[x]
         m = re.match(r"\s*catch\b([^{]*)\{", hdr)
@@ -186,6 +186,11 @@ def _do_receives(code, a, c, val):
     `catch E.a, E.b`처럼 enum case만 적은 catch는 val이 그 case(`E.a`, `E.a(1)`)일 때만 받는다. val이나 catch의 모양을
     모르면 받는다고 본다 (desk-ios #107 Damon 리뷰)."""
     v = re.fullmatch(r"([\w.]+\.[a-z_]\w*)(?:\(.*\))?", val or "", re.S)
+    joined = "\n".join(code)
+    # `enum Errors { static let forwarded = Failure.a }`처럼 이 파일 타입의 static 멤버를 던지면 그 값의 타입을 이름으로 알 수 없다.
+    # case가 아니므로 catch의 모양과 비교하지 않고 받는다고 본다 (auth-ios #234 Damon 리뷰).
+    if v and _static_member(joined, *v.group(1).rsplit(".", 1)):
+        v = None
     for cl in _catch_clauses(code, a, c):
         pats, depth, cur = [], 0, ""
         for ch in cl:
@@ -207,11 +212,25 @@ def _do_receives(code, a, c, val):
         typ = re.fullmatch(r"\s*(?:is|(?:let|var)\s+\w+\s+as)\s+([\w.]+)\s*", cl)
         if v and typ and len(pats) == 1:
             owner, other = v.group(1).rsplit(".", 1)[0].split(".")[-1], typ.group(1).split(".")[-1]
-            joined = "\n".join(code)
             if owner != other and re.search(r"\benum\s+" + re.escape(owner) + r"\b", joined) and \
                     re.search(r"\b(?:enum|struct|class|actor)\s+" + re.escape(other) + r"\b", joined):
                 continue
         return True
+    return False
+
+
+def _static_member(joined, owner, member):
+    """joined에 선언한 타입 owner(경로면 마지막 이름)의 본문이나 extension에 `static let|var|func member`가 있는지."""
+    owner = owner.split(".")[-1]
+    for x in re.finditer(r"\b(?:enum|struct|class|actor|extension)\s+" + re.escape(owner) + r"\b[^{;]*\{", joined):
+        depth, p, body = 1, x.end(), []
+        while p < len(joined) and depth:
+            depth += joined[p] == "{"
+            depth -= joined[p] == "}"
+            body.append(joined[p] if depth == 1 else " ")
+            p += 1
+        if re.search(r"\bstatic\s+(?:let|var|func)\s+" + re.escape(member) + r"\b", "".join(body)):
+            return True
     return False
 
 
@@ -274,7 +293,7 @@ def _rebinds(code, a, j, k, name, target=None):
                 # 캡처 목록이나 괄호 매개변수가 닫힐 때까지, 그리고 다음 줄로 뗀 `in`까지 읽는다. 머리는 `in`에서 끝나므로 줄 수로
                 # 자르지 않는다 (chat-ios #1891, auth-ios #234, uikit-ios #1535 Damon 리뷰).
                 hdr, x = code[b][c + 1:], b
-                while x + 1 < len(code) and x - b < 12 and (
+                while x + 1 < len(code) and (
                         not hdr.strip() or hdr.count("[") > hdr.count("]") or hdr.count("(") > hdr.count(")") or
                         (re.match(r"\s*in\b", code[x + 1]) and not re.search(r"\bin\b", hdr) and
                          re.fullmatch(r"\s*(?:\[[^\]]*\])?[\w\s,:?!.()\[\]<>]*", hdr))):

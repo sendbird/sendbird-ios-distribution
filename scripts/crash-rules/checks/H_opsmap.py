@@ -25,6 +25,46 @@ def _func_span(code, line):
     return None
 
 
+def _block_end(text, o):
+    """text[o]의 `{`와 짝인 `}`의 위치. 짝이 없으면 text 끝."""
+    depth = 0
+    for q in range(o, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[q], 0)
+        if depth == 0:
+            return q
+    return len(text)
+
+
+def _cond_bindings(text, name):
+    """text 안 guard, if, while 조건의 `let name = (self.)?x` binding마다 (위치, `self.`를 붙였는지, x, 그 이름이 유효한 범위의 끝).
+    조건은 괄호 밖의 첫 `{`까지 읽는다. 조건 안 클로저(`contains(where: { $0 })`)는 괄호 안이라 본문으로 보지 않는다
+    (auth-ios #234, ai-agent-ios #1077 Damon 리뷰). if와 while의 binding은 본문 블록 안에서만, guard의 binding은 guard를 감싼
+    블록의 끝까지만 유효하다. 안쪽 블록에서 끝난 guard는 그 뒤의 같은 이름을 가리지 않는다 (auth-ios #234, ai-agent-ios #1077 Damon 리뷰)."""
+    out = []
+    for k in re.finditer(r"\b(guard|if|while)\b", text):
+        p, depth = k.end(), 0
+        while p < len(text) and not (text[p] == "{" and depth == 0):
+            depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(text[p], 0)
+            p += 1
+        if p >= len(text):
+            continue
+        cond = text[k.end():p]
+        if k.group(1) == "guard":
+            cond = re.sub(r"\belse\s*$", "", cond)
+            o, d = None, 0
+            for q in range(k.start() - 1, -1, -1):
+                d += {"}": 1, "{": -1}.get(text[q], 0)
+                if d < 0:
+                    o = q
+                    break
+            live = _block_end(text, o) if o is not None else len(text)
+        else:
+            live = _block_end(text, p)
+        for b in re.finditer(r"(?:^|,)\s*(?:let|var)\s+" + re.escape(name) + r"\s*=\s*(self\.)?(\w+)\b(?!\s*[(.\[])", cond):
+            out.append((k.end() + b.start(), bool(b.group(1)), b.group(2), live))
+    return sorted(out)
+
+
 CLOSE_RE = re.compile(r"\bsqlite3_close(?:_v2)?\s*\(\s*(?:self\.)?(\w+)\s*\)")
 
 
@@ -44,28 +84,18 @@ def _db_close_keeps_pointer(path, text, lines, code):
         if re.search(r"\bdeinit\b", code[f[0]]):
             continue
         prop = None
-        # 조건의 binding은 첫 조건이 아니어도 된다(`guard isOpen, let db = self.database`, 여러 줄 조건 포함).
-        # `[^{]*?`로 조건의 앞부분을 건너뛴다 (ai-agent-ios #1078 Damon 리뷰). 오른쪽이 `openTemporary()`처럼 호출이거나
-        # 멤버 접근이면 저장 프로퍼티를 꺼낸 것이 아니다 (ai-agent-ios #1077 Codex 리뷰).
+        # 조건의 binding은 첫 조건이 아니어도 된다(`guard isOpen, let db = self.database`, 여러 줄 조건 포함). 오른쪽이
+        # `openTemporary()`처럼 호출이거나 멤버 접근이면 저장 프로퍼티를 꺼낸 것이 아니다 (ai-agent-ios #1077 Codex 리뷰).
+        # cond는 아래에서 축약 binding을 찾을 때 `[^{]*?`로 조건의 앞부분을 건너뛴다 (ai-agent-ios #1078 Damon 리뷰).
         cond = r"\b(?:guard|if|while)\b(?:[^{]*?[\s,])?"
-        # 닫는 자리에서 유효한 binding만 따른다. 닫기 전에 끝난 `if let`, `while let` 블록의 binding은 그 블록 안에서만 쓰이고,
+        # 닫는 자리에서 유효한 binding만 따른다(_cond_bindings). 닫기 전에 끝난 블록의 binding은 그 블록 안에서만 쓰이고,
         # 그 뒤의 `guard let database = self.database`처럼 나중 binding이 이름을 다시 묶는다 (auth-ios #234 Damon 리뷰).
         text_body = "\n".join(body)
         at = sum(len(x) + 1 for x in body[:i - f[0]]) + m.start()
         bind = None
-        for b in re.finditer(cond + r"(?:let|var)\s+" + re.escape(arg) + r"\s*=\s*(self\.)?(\w+)\b(?!\s*[(.\[])", text_body):
-            if b.start() >= at:
-                break
-            if not b.group(0).startswith("guard"):
-                o, depth, end = text_body.find("{", b.end()), 0, len(text_body)
-                for q in range(o, len(text_body)) if o >= 0 else ():
-                    depth += {"{": 1, "}": -1}.get(text_body[q], 0)
-                    if depth == 0:
-                        end = q
-                        break
-                if at > end:
-                    continue
-            bind = b
+        for start, has_self, src, live in _cond_bindings(text_body, arg):
+            if start < at <= live:
+                bind = (has_self, src)
         # `func closeTemporary(_ database: OpaquePointer)`처럼 인자가 같은 이름이면 `self.` 없이 쓴 이름은 인자다.
         # 저장 프로퍼티는 닫히지 않는다 (ai-agent-ios #1078 Codex 리뷰). 다만 `let database = self.database`로 꺼냈으면 그 이름은
         # 저장 핸들이다 (chat-ios #1891 Damon 리뷰).
@@ -73,7 +103,7 @@ def _db_close_keeps_pointer(path, text, lines, code):
         # `guard let database = database`, `if let db = handle`처럼 `self.` 없이 매개변수를 꺼냈으면 닫는 것은 넘겨받은 핸들이다
         # (desk-ios #107 Damon 리뷰). 다만 `sqlite3_close(self.database)`로 닫으면 닫는 것은 저장 프로퍼티다
         # (chat-ios #1891, ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰).
-        if bind and not bind.group(1) and "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(bind.group(2)) + r"\s*:", sig):
+        if bind and not bind[0] and "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(bind[1]) + r"\s*:", sig):
             continue
         if not bind and "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(arg) + r"\s*:", sig):
             continue
@@ -86,7 +116,7 @@ def _db_close_keeps_pointer(path, text, lines, code):
         if "self." in m.group(0) and stored:
             prop = arg
         elif bind:
-            prop = bind.group(2)
+            prop = bind[1]
         elif re.search(r"\b(?:let|var)\s+" + re.escape(arg) + r"\b", own):
             continue                     # 함수 안에서 만든 지역 포인터 (열기 실패 경로)
         elif stored:

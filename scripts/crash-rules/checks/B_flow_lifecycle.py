@@ -322,13 +322,8 @@ def _is_value_of(code, thrown, name):
     # `name.a`를 그 타입의 값으로 본다 (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078, sendbird-ios-distribution #151,
     # desk-ios #107 Damon 리뷰).
     joined = "\n".join(code)
-    if not re.search(r"\b(?:enum|struct|class|actor|typealias)\s+" + re.escape(name.split(".")[-1]) + r"\b", joined):
-        # 다만 이 파일의 `extension name`에 선언한 static 멤버(`static let wrapped: Error = Other.a`)는 case가 아니라 다른 오류를
-        # 담을 수 있는 멤버다 (uikit-ios #1535 Codex 리뷰). 그 타입의 값을 담는 멤버(`static let example = name()`)만 그 타입의
-        # 값으로 본다 (ai-agent-ios #1077 Codex 리뷰).
-        blocks = list(_extension_blocks(joined, name.split(".")[-1]))
-        if any(re.search(r"\bstatic\s+(?:let|var|func)\s+" + re.escape(m.group(1)) + r"\b", block) for block in blocks):
-            return any(m.group(1) in _own_statics(block, name.split(".")[-1]) for block in blocks)
+    short, member = name.split(".")[-1], m.group(1)
+    if not re.search(r"\b(?:enum|struct|class|actor|typealias)\s+" + re.escape(short) + r"\b", joined):
         # repo의 다른 파일에서 그 타입을 찾으면 그 선언을 따른다. 거기서 static 멤버로 선언했으면 case가 아니고, case로 선언한
         # 것만 그 타입의 값이다 (sendbird/ios-toolbox #26, ai-agent-ios #1077, #1078 Kai 리뷰). static 멤버라도 그 타입의 값을
         # 담으면(`static let example = name()`) 그 타입의 값이다 (ai-agent-ios #1077 Codex 리뷰). repo에 선언이 없으면(다른
@@ -336,17 +331,33 @@ def _is_value_of(code, thrown, name):
         # `A.Failure`처럼 경로를 적었으면 그 경로의 선언과 extension만 본다. 다른 파일의 `B.Failure`에 같은 이름의 static 멤버가
         # 있어도 섞지 않는다. 경로가 없어 같은 이름의 타입이 여럿이면, 어느 한 곳의 case나 그 타입의 값을 담는 멤버이면 받는다고
         # 본다 (ai-agent-ios #1078 Damon 리뷰).
-        ents = _type_entries(name.split(".")[-1])
+        # 경로가 정확히 같은 선언이 있으면 그것만 보고, 없을 때만 `Outer.A.Failure`처럼 뒤가 같은 경로를 본다. 둘 다 없으면 다른
+        # 모듈의 타입이라 짧은 이름만 같은 관계없는 타입(`Local.Failure`)을 쓰지 않는다 (ai-agent-ios #1077, #1078 Damon, Kai 리뷰).
+        ents = _type_entries(short)
         if ents and "." in name:
-            ents = [e for e in ents if e[0] == name or e[0].endswith("." + name)] or ents
-        if ents and any(e[1] for e in ents):
-            member = m.group(1)
-            return any(member in e[2] or member in e[4] for e in ents)
-        return True
-    short = name.split(".")[-1]
-    return m.group(1) in _enum_cases(code, name) or any(
-        m.group(1) in _own_statics(block, short)
-        for block in _extension_blocks(joined, short, "extension|enum|struct|class|actor"))
+            ents = [e for e in ents if e[0] == name] or [e for e in ents if e[0].endswith("." + name)]
+        if not ents:
+            # repo를 모르면 이 파일의 `extension name`만 본다. 거기 선언한 static 멤버(`static let wrapped: Error = Other.a`)는
+            # case가 아니라 다른 오류를 담을 수 있는 멤버다 (uikit-ios #1535 Codex 리뷰).
+            blocks = [_flat(b) for b in _extension_blocks(joined, short)]
+            if any(re.search(r"\bstatic\s+(?:let|var|func)\s+" + re.escape(member) + r"\b", b) for b in blocks):
+                return member in _own_statics("\n".join(blocks), short)
+            return True
+        # 같은 경로의 선언과 extension은 한 타입이라 함께 본다. 본문의 `foreign: Error = Other.a`를 다른 extension의
+        # `forwarded = Failure.foreign`이 가리키면 다른 오류다 (auth-ios #234, ai-agent-ios #1078 Damon 리뷰). 다른 모듈 타입의
+        # extension만 있어도 거기 선언한 멤버는 그 선언을 따른다 (ai-agent-ios #1078 Kai 리뷰).
+        groups = {}
+        for e in ents:
+            groups.setdefault(e[0], []).append(e)
+        unknown = True
+        for es in groups.values():
+            if member in set().union(*(e[2] for e in es)) or member in _own_statics("\n".join(e[5] for e in es), short):
+                return True
+            if any(e[1] for e in es) or member in set().union(*(e[3] for e in es)):
+                unknown = False
+        return unknown
+    return member in _enum_cases(code, name) or member in _own_statics(
+        "\n".join(_flat(b) for b in _extension_blocks(joined, short, "extension|enum|struct|class|actor")), short)
 
 
 def _own_statics(block, name):
@@ -430,7 +441,8 @@ _TYPE_HEAD = re.compile(r"\b(enum|struct|class|actor|extension)\s+((?:\w+\.)*\w+
 
 def _type_entries(name):
     """repo의 Swift 파일에서 짧은 이름이 name인 타입의 선언과 extension 블록마다 (전체 경로, 선언인지, enum case 이름들,
-    static 멤버 이름들, 그중 name 타입의 값을 담는 static 멤버 이름들). 전체 경로는 감싼 타입 이름을 이어 붙인 것이다
+    static 멤버 이름들, 그중 name 타입의 값을 담는 static 멤버 이름들, 안쪽 블록을 지운 본문). 안쪽 타입(`struct Nested`)의
+    멤버는 이 타입의 멤버가 아니라 세지 않는다 (ai-agent-ios #1078 Damon 리뷰). 전체 경로는 감싼 타입 이름을 이어 붙인 것이다
     (`enum A { enum Failure … }`는 `A.Failure`, `extension B.Failure`는 `B.Failure`). repo 루트를 모르면 None."""
     root = _REPO["root"]
     if not root:
@@ -455,19 +467,26 @@ def _type_entries(name):
                     continue
                 outer = [h[4] for h in heads if h[1] <= start and end <= h[2]]
                 block = joined[body:end - 1]
-                flat, depth = [], 0
-                for ch in block:
-                    depth += ch == "{"
-                    flat.append(ch if depth == 0 or ch == "\n" else " ")
-                    depth -= ch == "}"
+                flat = _flat(block)
                 cases = set()
                 if kind == "enum":
-                    for c in re.finditer(r"\bcase\s+([^\n;]+)", "".join(flat)):
+                    for c in re.finditer(r"\bcase\s+([^\n;]+)", flat):
                         cases |= {y.group(1) for y in re.finditer(r"(?:^|,)\s*(\w+)", re.sub(r"\([^()]*\)|=[^,]*", "", c.group(1)))}
                 out.append((".".join(outer + [written]), kind != "extension", cases,
-                            set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", block)), _own_statics(block, name)))
+                            set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", flat)), _own_statics(flat, name), flat))
         _TYPE_MEMBERS[(root, name)] = out
     return _TYPE_MEMBERS[(root, name)]
+
+
+def _flat(block):
+    """block 안쪽의 `{ … }`를 공백으로 지운다(줄 수는 그대로). 안쪽 타입이나 함수 본문의 static 선언을 바깥 타입의 멤버로 세지 않는다
+    (ai-agent-ios #1078 Damon 리뷰)."""
+    out, depth = [], 0
+    for ch in block:
+        depth += ch == "{"
+        out.append(ch if depth == 0 or ch == "\n" else " ")
+        depth -= ch == "}"
+    return "".join(out)
 
 
 def _extension_blocks(joined, name, kinds="extension"):
