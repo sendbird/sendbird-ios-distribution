@@ -309,7 +309,14 @@ def _is_value_of(code, thrown, name):
     if re.fullmatch(re.escape(name) + r"\s*\(.*\)", thrown, re.S):
         return True
     m = re.fullmatch(re.escape(name) + r"\.(\w+)(?:\(.*\))?", thrown, re.S)
-    return bool(m) and m.group(1) in _enum_cases(code, name)
+    if not m:
+        return False
+    # 검사는 파일 하나씩 한다. 이 파일에 name 타입의 선언이 없으면 다른 파일의 enum일 수 있어 case를 확인하지 못한다. 그때는
+    # `name.a`를 그 타입의 값으로 본다 (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078, sendbird-ios-distribution #151,
+    # desk-ios #107 Damon 리뷰).
+    if not re.search(r"\b(?:enum|struct|class|actor|typealias)\s+" + re.escape(name.split(".")[-1]) + r"\b", "\n".join(code)):
+        return True
+    return m.group(1) in _enum_cases(code, name)
 
 
 def _catches_all(code, o, thrown=None):

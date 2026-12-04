@@ -128,18 +128,86 @@ def _block_head(code, a, c):
     return h
 
 
-def _block_end(code, a, col):
-    """a줄 col열 자리를 감싼 블록이 닫히는 줄. 끝까지 닫히지 않으면 마지막 줄 다음."""
+def _enclosing_do(code, j, k):
+    """j줄 k열을 감싼 블록을 안쪽부터 거슬러 올라가 do 블록을 찾는다. 찾으면 그 do 안에서 더 들어간 블록 수를, 함수나 클로저를
+    먼저 만나면 None을 돌려준다. 그 자리의 throw는 do의 catch로 간다."""
+    bal, n = 0, 0
+    for a in range(j, max(-1, j - 300), -1):
+        s = code[a][:k] if a == j else code[a]
+        for c in range(len(s) - 1, -1, -1):
+            if s[c] == "}":
+                bal += 1
+            elif s[c] == "{":
+                if bal:
+                    bal -= 1
+                    continue
+                head = _block_head(code, a, c)
+                if re.match(r"\s*(?:\}\s*)?do\b", head):
+                    return n
+                if not _PASS_HEAD.match(head):
+                    return None
+                n += 1
+    return None
+
+
+def _try_leaves(code, j, k, i, ci):
+    """j줄 k열의 try가 i줄 ci열(치환한 자리)을 감싼 do까지 오류를 내보내는지. 그 사이에 연 안쪽 do는 오류를 받고, 클로저 안의
+    try는 클로저가 불릴 때 던지므로 내보내지 않는다 (uikit-ios #1535 Damon 리뷰)."""
+    bal = 0
+    for a in range(j, i - 1, -1):
+        s = code[a][:k] if a == j else code[a]
+        lo = ci if a == i else 0
+        for c in range(len(s) - 1, lo - 1, -1):
+            if s[c] == "}":
+                bal += 1
+            elif s[c] == "{":
+                if bal:
+                    bal -= 1
+                    continue
+                head = _block_head(code, a, c)
+                if re.match(r"\s*(?:\}\s*)?do\b", head) or not _PASS_HEAD.match(head):
+                    return False
+    return True
+
+
+def _block_close(code, a, col):
+    """a줄 col열 자리를 감싼 블록을 닫는 `}`의 (줄, 열). 끝까지 닫히지 않으면 (마지막 줄 다음, 0)."""
     depth = 0
     for j in range(a, len(code)):
-        for ch in code[j][col if j == a else 0:]:
-            if ch == "{":
+        for c in range(col if j == a else 0, len(code[j])):
+            if code[j][c] == "{":
                 depth += 1
-            elif ch == "}":
+            elif code[j][c] == "}":
                 depth -= 1
                 if depth < 0:
-                    return j
-    return len(code)
+                    return j, c
+    return len(code), 0
+
+
+def _rebinds(code, a, j, k, name):
+    """a줄에 선언한 바깥 이름을 j줄 k열을 감싼 블록이 다시 묶는지. 클로저 매개변수(`{ alias in`), 캡처 목록의
+    `[alias = other]`, 안쪽 함수의 매개변수, `for alias in`은 다른 객체를 묶는다
+    (chat-ios #1891, auth-ios #234, uikit-ios #1535, sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰)."""
+    bal, n = 0, re.escape(name)
+    for b in range(j, a, -1):
+        s = code[b][:k] if b == j else code[b]
+        for c in range(len(s) - 1, -1, -1):
+            if s[c] == "}":
+                bal += 1
+            elif s[c] == "{":
+                if bal:
+                    bal -= 1
+                    continue
+                cl = re.match(r"\s*(\[[^\]]*\])?\s*(\(?[\w\s,:?!.\[\]<>]*\)?)\s*(?:async\s*)?(?:throws\s*)?(?:->\s*[\w?.]+\s*)?\bin\b",
+                              code[b][c + 1:])
+                if cl and (re.search(r"\b" + n + r"\s*=", cl.group(1) or "") or re.search(r"\b" + n + r"\b", cl.group(2))):
+                    return True
+                head = _block_head(code, b, c)
+                f = re.match(r"\s*for\s+(?:case\s+)?(.*?)\s+in\b", head)
+                if (f and re.search(r"\b" + n + r"\b", f.group(1))) or \
+                        re.search(r"\bfunc\b[^{]*[(,]\s*(?:\w+\s+)?" + n + r"\s*:", head):
+                    return True
+    return False
 
 
 def _passable_blocks(code, i, col, name):
@@ -182,25 +250,47 @@ def _replace_then_old_range(path, text, lines, code):
         # 별칭은 그 이름을 쓰는 줄보다 앞에 선언했고, 선언한 블록이 아직 끝나지 않은 것만 따른다. 앞 함수의 같은 이름이나 뒤에 선언한
         # 별칭이 앞의 이름을 바꾸지 않는다 (auth-ios #234 Damon 리뷰). 선언한 블록이 끝나면 그 별칭도 끝난다 (chat-ios #1891 Damon 리뷰).
         # 치환한 자리를 감싼 클로저 밖에서 선언한 별칭도 클로저 안에서 같은 객체다 (uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
-        decls = [(a, _block_end(code, a, x.end()), x.group(1), x.group(2))
+        # 별칭은 선언한 블록을 닫는 `}`의 열까지 유효하다. `alias.addAttributes(…) }`처럼 닫는 줄의 `}` 앞도 포함한다
+        # (chat-ios #1891, ai-agent-ios #1078 Damon 리뷰).
+        decls = [(a, _block_close(code, a, x.end()), x.group(1), x.group(2))
                  for a in range(max(0, i - 300), min(i + 13, len(code)))
                  for x in [alias.search(code[a])] if x and x.group(1) != x.group(2)]
 
-        def aliases_before(j):
-            return {n: t for a, e, n, t in decls if a < j < e}
-        recv = _same_string(_receiver(l, m.start()), aliases_before(i))
+        def aliases_before(j, k):
+            return {n: t for a, e, n, t in decls if a < j and (j, k) < e and not _rebinds(code, a, j, k, n)}
+        recv = _same_string(_receiver(l, m.start()), aliases_before(i, m.start()))
         bind = re.compile(r"(?:\b(?:let|var)\s+|(?<![\w.])(?=\w+\s*=[^=]))" + name + r"\b\s*(?::[^=]*)?=(?!=)")
         use = re.compile(r"\.(addAttribute|addAttributes|setAttributes)\(.*range:\s*" + name + r"\.range\b")
         # fresh: 다시 찾은 범위가 유효한 가장 얕은 깊이. alt: 치환한 분기가 끝나고 이어지는 else, catch 분기의 깊이.
         # skip: 치환한 경로가 건너뛰는 자리(다음 case, break나 continue 뒤)의 깊이. 그 깊이의 블록이 끝날 때까지 보지 않는다.
         # tried: 치환한 뒤 던지는 try를 지났는지. 지났으면 do의 catch도 치환한 뒤에 닿는다.
-        depth, floor, fresh, alt, skip, out, tried = 0, 0, None, None, None, False, False
+        # call_end: 치환 호출을 닫는 `)`의 (줄, 열). 그 앞은 치환하기 전에 도는 인자다.
+        call_end, par = (len(code), 0), 0
+        for a in range(i, min(i + 13, len(code))):
+            for c in range(m.start() + len("replaceCharacters") if a == i else 0, len(code[a])):
+                par += code[a][c] == "("
+                par -= code[a][c] == ")"
+                if par == 0 and code[a][c] == ")":
+                    call_end = (a, c)
+                    break
+            if call_end[0] < len(code):
+                break
+        # fell: 치환한 경로의 case가 fallthrough로 끝났는지. 그러면 다음 case로 이어진다.
+        depth, floor, fresh, alt, skip, out, tried, fell = 0, 0, None, None, None, False, False, False
         for j in range(i, min(i + 13, len(code))):
             line, start = code[j], (m.end() if j == i else 0)
-            # 치환한 case가 끝나면 다음 case는 다른 경로다 (uikit-ios #1535 Damon 리뷰)
+            # 치환한 case가 끝나면 다음 case는 다른 경로다 (uikit-ios #1535 Damon 리뷰). fallthrough로 끝났으면 바로 다음 case는
+            # 같은 경로다 (uikit-ios #1535 Damon 리뷰).
             if j > i and depth <= floor and re.match(r"\s*(?:case\b|default\s*:)", line):
-                skip = depth if skip is None else min(skip, depth)
-            if throwing.search(line, start):
+                if fell:
+                    fell = False
+                else:
+                    skip = depth if skip is None else min(skip, depth)
+            if depth <= floor and skip is None and re.search(r"(?<![\w.])fallthrough\b", line[start:]):
+                fell = True
+            # 치환 호출의 인자(`with: try f()`)에 있는 try는 치환하기 전에 돈다 (sendbird-ios-distribution #151 Damon 리뷰)
+            if any((j, x.start()) >= call_end and _try_leaves(code, j, x.start(), i, m.start())
+                   for x in throwing.finditer(line, start)):
                 tried = True
             toks = sorted([(x.start(), "b") for x in bind.finditer(line, start)]
                           + [(x.start(), "u") for x in use.finditer(line, start)]
@@ -233,7 +323,16 @@ def _replace_then_old_range(path, text, lines, code):
                     # 치환한 경로에서 조건 없이 도는 return, throw는 그 뒤의 사용에 닿지 않는다. break, continue는 그 반복문이나
                     # switch 끝으로 간다. 더 깊은 블록(`guard ok else { return }`) 안의 것은 조건부라 보지 않는다
                     # (uikit-ios #1535 Damon 리뷰).
+                    if t == "throw":
+                        # 치환한 뒤 던지면 조건 안의 throw라도 do의 catch는 치환한 뒤에 닿는다 (ai-agent-ios #1077 Damon 리뷰)
+                        tried = True
                     if depth <= floor:
+                        n = _enclosing_do(code, j, k) if t == "throw" else None
+                        if n is not None:
+                            # do 안의 throw는 catch로 가서 함수가 이어진다. 그 do 블록이 끝날 때까지만 건너뛰고, catch와 그 뒤는
+                            # 치환한 뒤의 경로로 본다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1078 Damon 리뷰).
+                            skip = depth - n if skip is None else min(skip, depth - n)
+                            continue
                         if t in ("return", "throw"):
                             out = True
                             break
@@ -260,7 +359,7 @@ def _replace_then_old_range(path, text, lines, code):
                     continue
                 # 치환한 문자열과 속성을 붙이는 문자열이 다르면 범위가 그대로다 (ai-agent-ios #1077 Codex 리뷰).
                 if fresh is None and (alt is None or depth <= alt) and skip is None and \
-                        _same_string(_receiver(line, k + 1), aliases_before(j)) == recv:
+                        _same_string(_receiver(line, k + 1), aliases_before(j, k)) == recv:
                     yield j + 1, "치환 전 match.range로 속성을 붙임. 치환 뒤 문자열이 짧아지면 NSRangeException"
             if out:
                 break

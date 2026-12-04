@@ -48,18 +48,22 @@ def _db_close_keeps_pointer(path, text, lines, code):
         # `[^{]*?`로 조건의 앞부분을 건너뛴다 (ai-agent-ios #1078 Damon 리뷰). 오른쪽이 `openTemporary()`처럼 호출이거나
         # 멤버 접근이면 저장 프로퍼티를 꺼낸 것이 아니다 (ai-agent-ios #1077 Codex 리뷰).
         cond = r"\b(?:guard|if|while)\b(?:[^{]*?[\s,])?"
-        bind = re.search(cond + r"(?:let|var)\s+" + re.escape(arg) + r"\s*=\s*(?:self\.)?(\w+)\b(?!\s*[(.\[])",
+        bind = re.search(cond + r"(?:let|var)\s+" + re.escape(arg) + r"\s*=\s*(self\.)?(\w+)\b(?!\s*[(.\[])",
                          "\n".join(body))
         # `func closeTemporary(_ database: OpaquePointer)`처럼 인자가 같은 이름이면 `self.` 없이 쓴 이름은 인자다.
         # 저장 프로퍼티는 닫히지 않는다 (ai-agent-ios #1078 Codex 리뷰). 다만 `let database = self.database`로 꺼냈으면 그 이름은
         # 저장 핸들이다 (chat-ios #1891 Damon 리뷰).
         sig = "\n".join(code[f[0]:f[1] + 1]).split("{", 1)[0]
+        # `guard let database = database`, `if let db = handle`처럼 `self.` 없이 매개변수를 꺼냈으면 닫는 것은 넘겨받은 핸들이다
+        # (desk-ios #107 Damon 리뷰)
+        if bind and not bind.group(1) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(bind.group(2)) + r"\s*:", sig):
+            continue
         if not bind and "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(arg) + r"\s*:", sig):
             continue
         # 축약 binding(guard let database else, if let database {)은 바깥의 같은 이름을 꺼낸 것이라 지역 선언이 아니다
         own = re.sub("(" + cond + r")(?:let|var)\s+" + re.escape(arg) + r"\s*(?=else\b|\{|,)", r"\1", "\n".join(body))
         if bind:
-            prop = bind.group(1)
+            prop = bind.group(2)
         elif re.search(r"\b(?:let|var)\s+" + re.escape(arg) + r"\b", own):
             continue                     # 함수 안에서 만든 지역 포인터 (열기 실패 경로)
         elif re.search(r"^\s*(?:(?:private|fileprivate|internal|public|package)(?:\(set\))?\s+)*var\s+" + re.escape(arg) + r"\b",

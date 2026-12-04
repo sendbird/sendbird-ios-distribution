@@ -58,6 +58,7 @@ class Blocks:
         # 타입에 선언한 큐다 (auth-ios #234, ai-agent-ios #1077, #1078 Damon 리뷰).
         close = dict(pairs)
         self.pairs = pairs
+        self.close = close
         self.type_spans = []
         # 같은 파일의 `class C: A`에서 C의 부모 A. C 안에서 부르는 큐가 C에 없으면 A에 선언한 큐다
         # (sendbird-ios-distribution #151 Damon 리뷰).
@@ -150,13 +151,42 @@ class Blocks:
         while k > 0 and fl - k < 15 and not re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(", self.code[k]):
             k -= 1
         sig = "\n".join(self.code[k:fl] + [self.code[fl][:fc]])
-        body = "\n".join([self.code[fl][fc:]] + self.code[fl + 1:i] + ([self.code[i][:c]] if i > fl else []))
+        fo, at = self.offsets[fl] + fc, self.offsets[i] + c
         out = set()
         for n in self.queue_names:
-            if re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(n) + r"\s*:", sig) or re.search(
-                    r"\b(?:let|var)\s+" + re.escape(n) + r"\b(?!\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\()", body):
+            if re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(n) + r"\s*:", sig):
                 out.add(n)
+                continue
+            # 지역 선언은 그 선언의 범위가 쓰는 자리를 감쌀 때만 가린다. if나 do 블록이 끝나면 다시 프로퍼티의 큐다
+            # (chat-ios #1891, auth-ios #234, uikit-ios #1535, sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
+            for m in re.finditer(r"\b(?:let|var)\s+" + re.escape(n) + r"\b(?!\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\()",
+                                 self.joined[fo:at]):
+                o, cl = self._decl_scope(fo + m.start(), fo + m.end())
+                if o < at < cl:
+                    out.add(n)
+                    break
         return out
+
+    def _in_signature(self, start):
+        """joined의 start가 func, init, subscript 선언의 매개변수 목록 안인지."""
+        seg = self.joined[max(0, start - 400):start + 1]
+        last = None
+        for last in re.finditer(r"\b(?:func\s+[^\s(<]+|init\s*[?!]?|subscript)\s*(?:<[^>]*>)?\s*\(", seg):
+            pass
+        return bool(last) and not re.search(r"[{}]", seg[last.end():])
+
+    def _decl_scope(self, start, end):
+        """joined의 start에 있는 let, var 선언이 유효한 블록 (여는 자리, 닫는 자리). `if let a = …`, `while let`처럼 조건의
+        바인딩은 이어지는 블록 안에서만 유효하고, 그 밖의 선언은 감싼 가장 안쪽 블록이 끝날 때까지 유효하다
+        (chat-ios #1891 Damon 리뷰)."""
+        ls = self.joined.rfind("\n", 0, start) + 1
+        pre = self.joined[ls:start]
+        if re.search(r"\b(?:if|while)\b[^{}]*$", pre) or (not pre.strip() and self.joined[:ls].rstrip().endswith(",")):
+            k = self.joined.find("{", end)
+            if k in self.close:
+                return k, self.close[k]
+        enc = [p for p in self.pairs if p[0] < start < p[1]]
+        return max(enc) if enc else (-1, len(self.joined))
 
     def _type_at(self, at):
         """at 자리를 감싼 가장 안쪽 타입이나 extension의 이름(마지막 부분). 없으면 None."""
@@ -169,7 +199,9 @@ class Blocks:
         concurrent로 본다. `A.queue`나 `a.queue`처럼 다른 이름을 붙여 부르면(qual) 쓰는 자리가 아니라 A나 a의 타입에 선언한 큐를
         따르고, 타입을 모르면 그 이름의 선언 중 하나라도 concurrent일 때 concurrent로 본다."""
         at = self.offsets[i] + c
-        if qual and qual.startswith("self."):
+        # `self.a`의 a는 프로퍼티다. 같은 이름의 매개변수나 지역 변수를 보지 않는다 (ai-agent-ios #1077 Damon 리뷰).
+        member = bool(qual and qual.startswith("self."))
+        if member:
             qual = qual[5:]
         owner, other = self._type_at(at), qual not in (None, "self", "Self")
 
@@ -182,20 +214,32 @@ class Blocks:
                 # 변수 이름이면 쓰는 자리를 감싼 가장 안쪽 블록의 선언을 따른다. 앞 함수의 `let a = A()`가 다른 타입의
                 # 프로퍼티 `let a: C`를 바꾸지 않는다 (ai-agent-ios #1078 Damon 리뷰).
                 best = None
-                for m in re.finditer(r"\b(?:let|var)\s+" + re.escape(qual) + r"\s*(?::\s*([\w.]+)|=\s*([\w.]+)\s*\()",
-                                     self.joined):
-                    enc = [p for p in self.pairs if p[0] < m.start() < p[1]]
-                    o, c = max(enc) if enc else (-1, len(self.joined))
+                decl = r"\b(?:let|var)\s+" + re.escape(qual) + r"\s*(?::\s*([\w.]+)|=\s*([\w.]+)\s*\()"
+                for m in ([] if member else re.finditer(decl, self.joined)):
+                    # `if let a = Serial(true)`의 a는 그 if 블록 안에서만 유효하다 (chat-ios #1891 Damon 리뷰)
+                    o, c = self._decl_scope(m.start(), m.end())
                     if o < at < c and (best is None or o > best[0]):
                         best = (o, m)
                 # 매개변수(`func add(to a: A)`)는 바로 뒤에 여는 함수 본문 안에서 그 타입이다. 다른 함수의 지역 변수가 매개변수의
                 # 타입을 바꾸지 않는다 (ai-agent-ios #1077 Damon 리뷰).
-                for m in re.finditer(r"[(,]\s*(?:\w+\s+)?" + re.escape(qual) + r"\s*:\s*(?:inout\s+)?(?:any\s+)?([\w.]+)",
-                                     self.joined):
+                for m in ([] if member else re.finditer(
+                        r"[(,]\s*(?:\w+\s+)?" + re.escape(qual) + r"\s*:\s*(?:inout\s+)?(?:any\s+)?([\w.]+)", self.joined)):
+                    # `register(manager: manager)` 같은 호출 인자는 매개변수가 아니다 (chat-ios #1891, uikit-ios #1535 Damon 리뷰)
+                    if not self._in_signature(m.start()):
+                        continue
                     k = self.joined.find("{", m.end())
                     body = [p for p in self.pairs if p[0] == k]
                     if body and body[0][0] < at < body[0][1] and (best is None or k > best[0]):
                         best = (k, m)
+                if member or best is None:
+                    # 쓰는 자리의 타입 본문에 바로 선언한 프로퍼티. extension 안이면 extension이 늘리는 타입의 프로퍼티다
+                    # (uikit-ios #1535, desk-ios #107 Damon 리뷰).
+                    here = {o for n, o, _ in self.type_spans if n == self._type_at(at)}
+                    for m in re.finditer(decl, self.joined):
+                        enc = [p for p in self.pairs if p[0] < m.start() < p[1]]
+                        if enc and max(enc)[0] in here:
+                            best = (max(enc)[0], m)
+                            break
                 owner = full(best[1].group(1) or best[1].group(2)) if best else None
         # 그 타입에 큐 선언이 없으면 같은 파일의 부모 클래스를 거슬러 올라간다 (sendbird-ios-distribution #151 Damon 리뷰)
         seen = set()
