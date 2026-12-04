@@ -1232,9 +1232,15 @@ def _check_dispose_flag(path, text, lines, code):
         owner = None
         for k in range(j, -1, -1):
             m = re.search(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|package|internal|private|fileprivate|open|final)\s+)*(class|actor|struct|extension)\s+\w", code[k])
-            if m:
-                owner = m.group(1)
-                break
+            if not m:
+                continue
+            # 위에 있어도 이미 닫힌 안쪽 타입(`private final class RequestTasks { … }`)은 이 줄을 감싸지 않는다. 이 줄을 감싼 타입이
+            # actor인지 본다 (ai-agent-ios #1078 Codex 리뷰).
+            o = _first_brace(code, k, m.end())
+            if o and o[0] < j and _match_brace(code, *o) < j:
+                continue
+            owner = m.group(1)
+            break
         if owner == "actor":
             continue
         yield j + 1, "dispose 상태 Bool을 잠금 없이 바꿈. 다른 큐에서 검사를 지난 작업이 dispose 뒤에도 이어짐"

@@ -317,7 +317,12 @@ def _check_undequeued_cell(path, text, lines, code):
 # COUNT-09: reloadRows나 reloadItems를 부르기 전에 화면 개수와 데이터 개수를 비교하지 않음
 def _check_partial_reload(path, text, lines, code):
     for i, l in enumerate(code):
-        if not re.search(r"\.(reloadRows|reloadItems|insertRows|deleteRows|insertItems|deleteItems|moveRow|moveItem)\s*\(\s*at\s*:", l):
+        m = re.search(r"((?:[\w.]|\(\))*)\.(reloadRows|reloadItems|insertRows|deleteRows|insertItems|deleteItems|moveRow|moveItem)\s*\(\s*at\s*:", l)
+        if not m:
+            continue
+        # `FileManager.default.moveItem(at:to:)`과 캐시의 `diskCache.moveItem(at:key:)`은 파일을 옮긴다. 화면 갱신이 아니다
+        # (ai-agent-ios #1078 Codex 리뷰).
+        if m.group(2) == "moveItem" and re.search(r"(?i)file\w*manager|disk\w*cache", m.group(1)):
             continue
         start = _func_start(code, i)
         ctx = "\n".join(code[start:i + 1])

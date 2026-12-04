@@ -260,7 +260,7 @@ def _receiving_clause(code, a, c, val, at=None, full=False):
                 maybe.add(idx)
             continue
         if not v and vt and cl.strip() and all(re.fullmatch(r"[\w.]+\.\w+", p) for p in pats) and \
-                not any(p.rsplit(".", 1)[0].split(".")[-1] == vt.split(".")[-1] for p in pats):
+                not any(_same_type(joined, p.rsplit(".", 1)[0], vt) for p in pats):
             continue
         # `catch is Other`, `catch let error as Other`는 Other 타입의 오류만 받는다. 던진 값이 이 파일의 `enum Failure` case이고
         # Other가 이 파일에 선언한 다른 구체 타입이면 받지 않는다. 프로토콜이나 모르는 타입은 지금처럼 받는다고 본다
@@ -271,20 +271,33 @@ def _receiving_clause(code, a, c, val, at=None, full=False):
         known = v.group(1).rsplit(".", 1)[0] if v else vt
         if known and typ and len(pats) == 1:
             owner, other = known.split(".")[-1], typ.group(1).split(".")[-1]
-            if owner != other and re.search(r"\benum\s+" + re.escape(owner) + r"\b", joined) and \
+            if not _same_type(joined, known, typ.group(1)) and re.search(r"\benum\s+" + re.escape(owner) + r"\b", joined) and \
                     re.search(r"\b(?:enum|struct|class|actor)\s+" + re.escape(other) + r"\b", joined):
                 continue
         # 반드시 받는 catch는 패턴이 없는 `catch`, 모두 묶는 `catch let error`, 던진 값과 같은 타입을 받는 `catch is Failure`뿐이다.
         # `throw error`처럼 던진 값을 모르거나, 프로토콜이나 모르는 타입을 받는 catch는 받지 못할 수도 있어 그 뒤의 catch도
         # 치환한 뒤에 닿는다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078,
         # sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
-        same = known and typ and known.split(".")[-1] == typ.group(1).split(".")[-1]
+        # 이 파일에 선언한 두 타입은 전체 경로로 비교한다. `catch is B.Failure`는 `A.Failure`의 값을 받지 않는다
+        # (ai-agent-ios #1077 Codex 리뷰, desk-ios #107 Damon 리뷰).
+        same = known and typ and _same_type(joined, known, typ.group(1))
         if not any(cond) and (not cl.strip() or re.fullmatch(r"\s*(?:let|var)\s+\w+\s*", pats[0]) and len(pats) == 1 or same):
             return (maybe | {idx}, True) if full else maybe | {idx}
         maybe.add(idx)
     if full:
         return (maybe, False) if maybe else None
     return maybe or None
+
+
+def _same_type(joined, x, y):
+    """타입 이름 x와 y가 같은 타입일 수 있는지. 둘 다 이 파일에 선언한 전체 경로(`A.Failure`, `B.Failure`)면 경로가 같아야 같고,
+    하나라도 이 파일에서 찾지 못한 이름이면 지금처럼 마지막 이름으로 비교한다."""
+    if x == y:
+        return True
+    paths = {q for q, _ in _type_paths(joined)}
+    if x in paths and y in paths:
+        return False
+    return x.split(".")[-1] == y.split(".")[-1]
 
 
 def _top_split(text):
@@ -364,15 +377,40 @@ def _real_type(joined, name, path):
     if head == "Self":
         head = path
     else:
-        m = re.search(r"\btypealias\s+" + re.escape(head) + r"\s*=\s*([\w.]+)", joined)
-        if m:
-            head = m.group(1)
-        elif path:
+        # typealias도 path에서 보이는 것만 쓴다. `enum B { typealias Alias = Other }`의 Alias는 B 안에서만 Other이고, 맨 위의
+        # `typealias Alias = Failure`가 B 안의 Alias를 가리지 않는다. 다른 타입 안의 `typealias Failure = Other`도 맨 위의
+        # Failure를 바꾸지 않는다 (auth-ios #234, sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
+        alias = _alias(joined, head, path)
+        scope = path
+        if alias:
+            head, scope = alias
+        # 대상의 짧은 이름은 typealias를 선언한 타입부터 찾는다.
+        if scope:
             paths = {q for q, _ in _type_paths(joined)}
-            parts = path.split(".")
+            parts = scope.split(".")
             head = next((".".join(parts[:n]) + "." + head for n in range(len(parts), 0, -1)
                          if ".".join(parts[:n]) + "." + head in paths), head)
     return head + ("." + tail if tail else "")
+
+
+def _alias(joined, name, path):
+    """path 안에서 보이는 `typealias name = 대상`의 (대상, 선언한 타입의 경로). path를 감싼 타입의 본문부터 바깥으로 찾고, 타입
+    밖에 둔 것은 마지막에 본다. 다른 타입 안에 둔 typealias는 보이지 않는다. 없으면 None."""
+    if not re.search(r"\btypealias\s+" + re.escape(name) + r"\b", joined):
+        return None
+    pat = re.compile(r"\btypealias\s+" + re.escape(name) + r"\s*=\s*([\w.]+)")
+    parts = path.split(".") if path else []
+    types = _type_paths(joined)
+    for n in range(len(parts), 0, -1):
+        scope = ".".join(parts[:n])
+        for q, body in types:
+            m = pat.search(body) if q == scope else None
+            if m:
+                return m.group(1), scope
+    for m in pat.finditer(joined):
+        if not _scopes_at(joined, m.start()):
+            return m.group(1), ""
+    return None
 
 
 def _case_ref(joined, name, strict):
