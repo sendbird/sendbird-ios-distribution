@@ -160,6 +160,11 @@ These coupling rules are enforced by `s.dependency` lines, not by tooling — re
 | Package version | `tag-distribution.yml` there cuts the next `X.Y.Z` after the PR is merged |
 
 - `MessageTemplateRenderer` has no Sendbird SDK dependency. UIKit, SwiftUI and SendbirdAIAgentCore use it from 1.0.5 of this package (`from:`).
+    - Their public packages depend on the `SendbirdUIMessageTemplate` product, not on `MessageTemplateRenderer`. SwiftPM builds only modules some target depends on, so with the renderer product an app linking only an SDK gets "no such module 'SendbirdUIMessageTemplate'".
+- Released `sendbird-uikit-ios-spm` 3.36.5 and older also declare a `SendbirdUIMessageTemplate` product. An app that resolves one of them together with 1.0.5 or later of this package fails with "multiple packages declare products with a conflicting name". This is accepted:
+    - It stops at package resolution. A shipped app never breaks at run time.
+    - The new UIKit, SwiftUI and SendbirdAIAgentCore ship on the same day, and the new `sendbird-uikit-ios-spm` drops that product. Apps that update all of them resolve.
+    - Apps that do not update are not affected. SendbirdAIAgentCore 1.24.4 and older pin this package with `exact:` at 1.0.4 or lower, and released UIKit and SwiftUI packages do not depend on this package.
 - The `SendbirdUIMessageTemplate` pod stops at 3.36.5. Released UIKit podspecs accept `>= 3.36.5`, so a renderer under that pod name would crash apps that use released UIKit binaries.
 - The iOS floor in `Package.swift` is 13. `sendbird-uikit-ios-spm` declares iOS 13 and depends on this package, and SwiftPM refuses a dependency that needs a newer iOS. The renderer release lowers it if it is higher.
 - A package version cut by message-template-ios carries copies of the previous version's `SendbirdMarkdownUI`, `SendbirdNetworkImage` and `Splash` zips. ai-agent-ios release CI downloads them from the `DISTRIBUTION_PACKAGE_VERSION` release and reuses an existing tag.
