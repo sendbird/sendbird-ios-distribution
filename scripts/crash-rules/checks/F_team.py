@@ -63,6 +63,23 @@ def _joined(code, j):
     return code[j]
 
 
+def _raw_is_uint(code, spans, q, seen=()):
+    """타입 q의 rawValue가 UInt인지. q에 rawValue 선언이 없으면 같은 파일의 부모 클래스에서 찾는다 (desk-ios #107 Damon 리뷰)."""
+    own = [(s0, e0) for s0, e0, n in spans if n == q]
+    if any(re.search(r"(?::|,)\s*UInt\s*(?:,|\{|$)", _head(code, s0)) for s0, _ in own) or any(
+            _UINT_RAW.search(_joined(code, j)) and _owner(spans, j) == q for s0, e0 in own for j in range(s0, e0 + 1)):
+        return True
+    if any(re.search(r"\b(?:let|var)\s+rawValue\b|\btypealias\s+RawValue\b", code[j]) and _owner(spans, j) == q
+           for s0, e0 in own for j in range(s0, e0 + 1)):
+        return False
+    names = {n for _, _, n in spans}
+    for s0, _ in own:
+        m = re.search(r"\bclass\s+[\w.]+\s*(?:<[^>{]*>)?\s*:\s*([\w.]+)", _head(code, s0))
+        if m and m.group(1) in names and m.group(1) not in seen and m.group(1) != q:
+            return _raw_is_uint(code, spans, m.group(1), seen + (q,))
+    return False
+
+
 def _uint_raw_hash(path, text, lines, code):
     # rawValue가 UInt인 타입에서만 Int(rawValue)가 종료된다. Int rawValue면 그대로 안전하다.
     # 파일 전체가 아니라 hash를 가진 타입(같은 파일의 extension 포함)의 rawValue 타입으로 판단한다 (ai-agent-ios #1077 Codex 리뷰).
@@ -75,10 +92,7 @@ def _uint_raw_hash(path, text, lines, code):
         q = _owner(spans, i)
         if q is None:
             continue
-        own = [(s0, e0) for s0, e0, n in spans if n == q]
-        uint = any(re.search(r"(?::|,)\s*UInt\s*(?:,|\{|$)", _head(code, s0)) for s0, _ in own) or any(
-            _UINT_RAW.search(_joined(code, j)) and _owner(spans, j) == q for s0, e0 in own for j in range(s0, e0 + 1))
-        if uint:
+        if _raw_is_uint(code, spans, q):
             yield i + 1, "UInt rawValue를 Int(rawValue)로 바꿈. UInt.max에서 종료"
 
 

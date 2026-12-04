@@ -40,6 +40,14 @@ def _db_close_keeps_pointer(path, text, lines, code):
         if not f:
             continue
         body = code[f[0]:f[1] + 1]
+        # deinit에서 닫으면 객체가 사라져 같은 객체가 닫힌 핸들을 다시 쓸 일이 없다 (ai-agent-ios #1077 Codex 리뷰)
+        if re.search(r"\bdeinit\b", code[f[0]]):
+            continue
+        # `func closeTemporary(_ database: OpaquePointer)`처럼 인자가 같은 이름이면 `self.` 없이 쓴 이름은 인자다.
+        # 저장 프로퍼티는 닫히지 않는다 (ai-agent-ios #1078 Codex 리뷰).
+        sig = "\n".join(code[f[0]:f[1] + 1]).split("{", 1)[0]
+        if "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(arg) + r"\s*:", sig):
+            continue
         prop = None
         # 조건의 binding은 첫 조건이 아니어도 된다(`guard isOpen, let db = self.database`, 여러 줄 조건 포함).
         # `[^{]*?`로 조건의 앞부분을 건너뛴다 (ai-agent-ios #1078 Damon 리뷰).

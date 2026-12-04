@@ -331,15 +331,16 @@ def _exits_scope(code, j, k, scope, kw="return", label=None):
             if re.search(r"(?<![\w.])" + re.escape(label) + r"\s*:\s*(?:for|while|repeat|do|if|switch)\b[^{}]*$", h):
                 return False
         if kw in ("break", "continue") and not label:
-            if re.search(r"(?:^|[\s}])(?:for|while|repeat)\b[^{}]*$", head):
+            # `check(item, for: target)`의 `for:`처럼 `:`가 붙은 말은 인자 이름표라 반복문이 아니다 (auth-ios #234 Damon 리뷰)
+            if re.search(r"(?:^|[\s}])(?:for|while|repeat)\b(?!\s*:)[^{}]*$", head):
                 return False
-            if kw == "break" and re.search(r"(?:^|[\s}])switch\b[^{}]*$", head):
+            if kw == "break" and re.search(r"(?:^|[\s}])switch\b(?!\s*:)[^{}]*$", head):
                 return False
         at = o
 
 
 def _defer_runs(code, b, e):
-    """b~e 줄의 `defer { }` 본문과 그 본문이 실제로 도는 자리의 목록 [((여는 줄, 열), (닫는 줄, 열), (도는 줄, 열))].
+    """b~e 줄의 `defer { }` 본문과 그 본문이 실제로 도는 자리들의 목록 [((여는 줄, 열), (닫는 줄, 열), [(도는 줄, 열), …])].
     defer 본문은 defer를 둔 블록이 끝날 때 돈다. 그 블록의 `}`가 도는 자리다 (ai-agent-ios #1077 Codex 리뷰).
     그 전에 return, throw, break, continue로 블록을 빠져나가면 그 자리에서 돈다. 클로저 안의 return은 블록을 끝내지
     않는다 (ai-agent-ios #1077, desk-ios #107 Damon 리뷰)."""
@@ -352,18 +353,17 @@ def _defer_runs(code, b, e):
             end = _close_of(code, scope[0], scope[1], e) if scope else None
             if not (body and end):
                 continue
-            run = end
+            # 블록을 빠져나가는 모든 자리와 블록 끝이 도는 자리다. 조건 안에서 enter한 뒤 던지는 경로와 조건이 거짓으로 끝까지
+            # 가는 경로를 따로 본다 (ai-agent-ios #1077 Damon 리뷰).
+            runs = []
             for jj in range(body[0], end[0] + 1):
                 # 밖으로 던지는 `try`도 블록을 끝낼 수 있다. `try?`와 `try!`는 던지지 않는다 (auth-ios #234 Damon 리뷰).
-                for x in re.finditer(r"\b(return|throw|break|continue|try(?![?!]))\b([ \t]+\w+)?", code[jj]):
+                # `lock.try()`처럼 `.` 뒤의 말은 메서드라 키워드가 아니다 (uikit-ios #1535, desk-ios #107 Damon 리뷰).
+                for x in re.finditer(r"(?<![\w.])(return|throw|break|continue|try(?![?!]))\b([ \t]+\w+)?", code[jj]):
                     label = x.group(2).strip() if x.group(1) in ("break", "continue") and x.group(2) else None
-                    if (jj, x.start()) > body and (jj, x.start()) < run and _exits_scope(
-                            code, jj, x.start(), scope, x.group(1), label):
-                        run = (jj, x.start())
-                        break
-                if run != end:
-                    break
-            out.append(((j, ci), body, run))
+                    if body < (jj, x.start()) < end and _exits_scope(code, jj, x.start(), scope, x.group(1), label):
+                        runs.append((jj, x.start()))
+            out.append(((j, ci), body, runs + [end]))
     return out
 
 
@@ -406,22 +406,81 @@ def _if_chain(code, o, b, e):
     return first, branches, last_else
 
 
+def _switch_all_enter(code, o, e, enter):
+    """o의 `{`로 여는 switch에서 모든 case가 바로 안에서 enter하는지. switch는 모든 경우를 다루므로 그러면 enter가 switch
+    끝까지 이어진다. enter 앞에 break, return, throw, continue, fallthrough, try가 있으면 그 case는 enter를 건너뛸 수 있다."""
+    c = _close_of(code, o[0], o[1], e)
+    if c is None:
+        return False
+    lines = [code[j][o[1] + 1 if j == o[0] else 0: c[1] if j == c[0] else len(code[j])] for j in range(o[0], c[0] + 1)]
+    sections, depth = [], 0
+    for line in lines:
+        for k, ch in enumerate(line):
+            # 줄 첫머리의 case, default가 switch 바로 안의 경우 하나를 연다
+            if depth == 0 and not line[:k].strip() and re.match(r"(?:case\b|default\s*:|@unknown\s+default\s*:)", line[k:]):
+                sections.append("")
+            if ch in "{([":
+                depth += 1
+            elif ch in "})]":
+                depth -= 1
+            if sections:
+                sections[-1] += ch
+        if sections:
+            sections[-1] += "\n"
+    if not sections:
+        return False
+    for sec in sections:
+        m = enter.search(sec)
+        if not m:
+            return False
+        pre = sec[:m.start()]
+        if pre.count("{") != pre.count("}") or pre.count("(") != pre.count(")"):
+            return False
+        if re.search(r"(?<![\w.])(?:break|return|throw|continue|fallthrough|try)\b", pre[pre.find(":") + 1:]):
+            return False
+    return True
+
+
+def _throws_between(code, o, en, b):
+    """o의 `{`와 en 자리 사이에 이 블록 밖으로 던질 수 있는 `try`나 `throw`가 있는지. `lock.try()` 같은 메서드,
+    `tryCount` 같은 이름, `Result { try … }`처럼 사이의 클로저 안에서 던지는 것은 뺀다
+    (uikit-ios #1535, desk-ios #107, auth-ios #234 Damon 리뷰)."""
+    for j in range(o[0], en[0] + 1):
+        lo = o[1] + 1 if j == o[0] else 0
+        hi = en[1] if j == en[0] else len(code[j])
+        for x in re.finditer(r"(?<![\w.])(?:try\b(?![?!])|throw\b)", code[j]):
+            if not lo <= x.start() < hi:
+                continue
+            p = _open_before(code, j, x.start(), b)
+            while p is not None and p != o and not _is_closure_brace(code, *p):
+                p = _open_before(code, p[0], p[1], b)
+            if p == o:
+                return True
+    return False
+
+
 def _reaches(code, en, at, b, e):
     """en 자리의 enter가 at까지 이어지는지. en을 감싼 가장 안쪽 블록이 at보다 먼저 닫히면 조건이나 반복 안의 enter라
     at에서는 지나지 않았을 수 있다. 다음 블록은 조건 없이 도는 것으로 보고 바깥 블록으로 이어서 본다.
     - do 블록과 `queue.sync { }`: 블록 안에서 enter 앞에 던지는 코드가 없을 때 (ai-agent-ios #1077 Codex 리뷰,
       chat-ios #1891, uikit-ios #1535 Damon 리뷰)
-    - 마지막이 else인 if/else 사슬: 모든 분기가 바로 안에서 같은 group을 enter할 때 (auth-ios #234, uikit-ios #1535 Damon 리뷰)"""
+    - 마지막이 else인 if/else 사슬: 모든 분기가 바로 안에서 같은 group을 enter할 때 (auth-ios #234, uikit-ios #1535 Damon 리뷰)
+    - switch: 모든 case가 바로 안에서 같은 group을 enter할 때 (desk-ios #107 Damon 리뷰)"""
     g = re.match(r"([\w.]*\w)\.enter\(\)", code[en[0]][en[1]:]).group(1)
     enter = re.compile(r"(?<![\w.])(?:self\.)?" + re.escape(_qname(g)) + r"\.enter\(\)")
     o = _open_before(code, en[0], en[1], b)
     while o is not None:
-        head = code[o[0]][:o[1]] or (code[o[0] - 1] if o[0] else "")
+        head = code[o[0]][:o[1]]
+        # `{`만 있는 줄이면 윗줄이 머리다. 들여쓰기 공백만 있어도 같다 (desk-ios #107 Damon 리뷰).
+        if not head.strip():
+            head = code[o[0] - 1] if o[0] else ""
         if re.search(r"(?:^|[\s}])do\s*$", head) or re.search(r"\.sync\s*(?:\([^()]*\))?\s*$", head):
-            between = "\n".join([code[o[0]][o[1] + 1:]] + code[o[0] + 1:en[0]] + [code[en[0]][:en[1]]]) if en[0] > o[0] \
-                else code[o[0]][o[1] + 1:en[1]]
-            if re.search(r"\btry(?![?!])|\bthrow\b", between):
+            if _throws_between(code, o, en, b):
                 break
+            o = _open_before(code, o[0], o[1], b)
+            continue
+        # 모든 case가 enter하는 switch (desk-ios #107 Damon 리뷰)
+        if re.search(r"(?:^|[\s}])switch\b[^{}]*$", _brace_head(code, *o)) and _switch_all_enter(code, o, e, enter):
             o = _open_before(code, o[0], o[1], b)
             continue
         chain = _if_chain(code, o, b, e)
@@ -457,12 +516,13 @@ def _check_leave_before_enter(path, text, lines, code):
                     continue
                 owner = [x for x in stored if _inside([x], j, m.start())]
                 if not owner:
-                    # defer 안의 leave는 defer를 둔 블록이 끝날 때 돈다. defer 안에 defer가 있으면 바깥 defer가 도는 자리가 가장 늦다.
-                    runs = [r for o, c, r in defers if o < (j, m.start()) < c]
-                    at = max(runs) if runs else (j, m.start())
-                    # defer의 leave는 조건 없이 돈다. 그 자리 앞의 enter가 at보다 먼저 닫히는 if나 반복문 블록 안에만 있으면
-                    # 조건이 거짓일 때 enter 없이 leave한다 (ai-agent-ios #1077, #1078, desk-ios #107 Damon 리뷰).
-                    if (not any(en < at and _reaches(code, en, at, b, e) for en in enters[g])) if runs \
+                    # defer 안의 leave는 defer를 둔 블록을 떠날 때마다 돈다. defer 안에 defer가 있으면 가장 바깥 defer가 도는 자리들을 따른다.
+                    outer = [r for o, c, r in defers if o < (j, m.start()) < c]
+                    runs = outer[0] if outer else []
+                    # defer의 leave는 조건 없이 돈다. 도는 자리 가운데 하나라도 그 앞의 enter가 이어지지 않으면 enter 없이 leave한다.
+                    # enter가 그 자리보다 먼저 닫히는 if나 반복문 블록 안에만 있으면 이어지지 않는다
+                    # (ai-agent-ios #1077, #1078, desk-ios #107 Damon 리뷰).
+                    if any(not any(en < at and _reaches(code, en, at, b, e) for en in enters[g]) for at in runs) if runs \
                             else (j < first_enter[g][0]):
                         yield j + 1, f"{g}.leave()가 {g}.enter()보다 먼저 나옴. enter 없이 leave하면 dispatch_group_leave 불균형으로 종료"
                     continue
@@ -518,7 +578,7 @@ def _check_catch_recalls(path, text, lines, code):
                 break
         if do_line is None:
             continue
-        tries = [j for j in range(do_line, i + 1) if re.search(r"\btry\b(?![?!])", code[j])]
+        tries = [j for j in range(do_line, i + 1) if re.search(r"(?<![\w.])try\b(?![?!])", code[j])]
         if not tries:
             continue
         last_try = tries[-1]

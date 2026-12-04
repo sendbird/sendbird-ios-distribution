@@ -9,10 +9,11 @@ import re
 # 이 코드베이스에서 프로퍼티를 지키는 래퍼 이름
 WRAP = r"@(Atomic|InternalAtomic|SBUAtomic|SBAAtomic|MainActor|UserDefault|CodableUserDefault)\b"
 # 블록 앞에 오면 그 블록 안은 잠금이나 직렬 큐 안이라고 보는 호출
+# 직렬 큐와 main 큐의 `asyncAfter`도 `async`처럼 같은 큐에서 돈다 (chat-ios #1891, ai-agent-ios #1077 Damon 리뷰).
 SYNC_OPEN = re.compile(
     r"(\.sync\b|\bsync\s*\(|\.blockingAsync\b|\.withLock\b|\bwithLock\b|\bwithFieldLock\b|\.atomicMutate\b|\batomicMutate\b"
     r"|\.mutate\s*\(|\.performAndWait\b|flags:\s*\.barrier|\bMainActor\.run\b|\bMainActor\.assumeIsolated\b"
-    r"|\bDispatchQueue\.main\.(a?sync)\b|[qQ]ueue\w*\s*\??\.(async|addOperation)\b)[^{]*$")
+    r"|\bDispatchQueue\.main\.(a?sync|asyncAfter)\b|[qQ]ueue\w*\s*\??\.(async|asyncAfter|addOperation)\b)[^{]*$")
 TYPE_OPEN = re.compile(r"\b(class|struct|enum|extension|actor|protocol)\b[^{]*$")
 FUNC_OPEN = re.compile(r"(\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bdeinit\b|\bsubscript\b|\bget\b|\bset\b|\bdidSet\b|\bwillSet\b|\bvar\b[^=]*:)[^{]*$")
 CTRL_OPEN = re.compile(r"^\s*(\}\s*)?(if|guard|for|while|switch|else|do|catch|repeat|defer|case|default)\b")
@@ -55,6 +56,9 @@ class Blocks:
             enc = [p for p in pairs if p[0] < m.start() < p[1]]
             o, c = max(enc) if enc else (-1, len(joined))
             self.queues.append((m.group(1), o, c, bool(re.search(r"\battributes:\s*(?:\[[^\]]*)?\.concurrent\b", m.group(2)))))
+        # 같은 파일에서 `DispatchQueue(label:)`로 만든 큐 이름. `lockQ`처럼 이름에 queue가 없어도 그 큐의 async는
+        # 같은 큐에서 돈다 (desk-ios #107 Damon 리뷰).
+        self.queue_names = {q[0] for q in self.queues}
         for i, line in enumerate(code):
             self.start.append(list(stack))
             ev = []
@@ -84,7 +88,8 @@ class Blocks:
                             if re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bsubscript\b", code[k]):
                                 head = code[k].split("{")[0]
                                 break
-                    kind = self._kind(head, stack, prev if head is not prev else "", self._concurrent_at(i, c))
+                    kind = self._kind(head, stack, prev if head is not prev else "", self._concurrent_at(i, c),
+                                      self.queue_names)
                     stack.append(kind)
                     ev.append((c, "push", kind))
                 elif ch == "}":
@@ -116,12 +121,13 @@ class Blocks:
         return out
 
     @staticmethod
-    def _kind(head, stack, prev="", concurrent=()):
+    def _kind(head, stack, prev="", concurrent=(), queues=()):
         t = TASK_OPEN.search(head)
         if t:
             return "task_detached" if t.group(3) == "detached" else "task"
-        if SYNC_OPEN.search(head) and not re.search(r"\.global\s*\([^{]*$", head):
-            q = re.search(r"\b(\w+)\s*\??\.(?:a?sync|addOperation)\b[^{]*$", head)
+        named = re.search(r"(?<![\w.])(?:\w+\.)?(\w+)\s*\??\.(?:async|asyncAfter)\b[^{]*$", head)
+        if (SYNC_OPEN.search(head) or (named and named.group(1) in queues)) and not re.search(r"\.global\s*\([^{]*$", head):
+            q = re.search(r"\b(\w+)\s*\??\.(?:a?sync|asyncAfter|addOperation)\b[^{]*$", head)
             # barrier는 `flags: .barrier`나 `flags: [.barrier, …]`로 쓴다 (chat-ios #1891 Damon 리뷰).
             if not (q and q.group(1) in concurrent and not re.search(r"flags:\s*(?:\.barrier|\[[^\]]*\.barrier)", head)):
                 return "sync"
@@ -205,6 +211,16 @@ def local_value_enums(code):
 
 
 TYPE_DECL = re.compile(r"\b(class|struct|enum|extension|actor)\s+([\w.]+)\s*(?:<[^>{]*>)?\s*(?::\s*([^{]*))?")
+
+
+def _type_heads(types, k):
+    """k줄(0부터)을 감싼 타입 선언 줄과 그 윗줄(1부터). 타입에 붙은 `@MainActor`를 지우거나 주석으로 막은 PR도 그 타입 안의
+    쓰기 경고를 diff 범위에 넣으려고 의존 줄로 넘긴다 (ai-agent-ios #1078 Codex 리뷰)."""
+    out = set()
+    for s0, e0, _ in types.spans:
+        if s0 <= k <= e0:
+            out |= {s0 + 1, s0} if s0 > 0 else {s0 + 1}
+    return out
 
 
 class Types:
@@ -634,8 +650,11 @@ def _check_static_var(path, text, lines, code):
         # 경고와 기준 목록 지문을 선언한 타입과 이름으로 구분한다. 두 타입의 이름과 쓰기 줄이 같으면 줄 글자만으로는
         # 보호를 A에서 B로 옮긴 PR의 새 A 경고가 기존 B 경고로 가려진다 (chat-ios #1891, uikit-ios #1535 외 Damon 리뷰).
         full = f"{owner[0]}.{name}" if owner else name
+        # 선언과 쓰는 줄을 감싼 타입의 선언 줄(과 윗줄)도 넘긴다. 타입의 `@MainActor`만 지운 PR도 잡는다
+        # (ai-agent-ios #1078 Codex 리뷰).
         for k in writes:
-            yield k + 1, f"잠금 없는 static var {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl, full
+            yield k + 1, f"잠금 없는 static var {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", \
+                decl | _type_heads(types, i) | _type_heads(types, k), full
 
 
 # SHARED-02: NSMapTable, NSHashTable, NSMutable* 컨테이너를 잠금 밖에서 고치거나 순회함
@@ -711,7 +730,8 @@ def _check_shared_collection(path, text, lines, code):
         decl = {i + 1, i} if i > 0 else {i + 1}
         full = f"{key[0]}.{key[1]}" if key[0] else key[1]
         for w in ws:
-            yield w, f"공유 객체의 컬렉션 {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", decl, full
+            yield w, f"공유 객체의 컬렉션 {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", \
+                decl | _type_heads(types, i) | _type_heads(types, w - 1), full
 
 
 # SHARED-04: 여러 스레드가 쓰는 큐, 세션, 잠금, 중복 제거기를 lazy var로 만듦 (처음 접근이 겹치면 둘이 생김)
