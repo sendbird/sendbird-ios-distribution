@@ -23,7 +23,7 @@ let package = Package(
     name: "SendbirdPackages",
     platforms: [
         .macOS(.v12),
-        .iOS(.v14),
+        .iOS(.v13),
         .tvOS(.v14),
         .watchOS(.v7),
         .macCatalyst(.v15)
@@ -36,6 +36,14 @@ let package = Package(
         .library(
             name: "SendbirdNetworkImage",
             targets: ["SendbirdNetworkImage"]
+        ),
+        .library(
+            name: "MessageTemplateRenderer",
+            targets: ["MessageTemplateRenderer"]
+        ),
+        .library(
+            name: "SendbirdUIMessageTemplate",
+            targets: ["SendbirdUIMessageTemplate"]
         )
     ],
     targets: [
@@ -48,6 +56,16 @@ let package = Package(
             name: "SendbirdNetworkImage",
             url: "https://github.com/sendbird/sendbird-ios-distribution/releases/download/1.0.4/SendbirdNetworkImage.xcframework.zip",
             checksum: "d6571639fd4783b03d21bbf58843cd71e483edf2bf5c16e0e672814d6cb53b32"
+        ),
+        .binaryTarget(
+            name: "MessageTemplateRenderer",
+            url: "https://github.com/sendbird/sendbird-ios-distribution/releases/download/MessageTemplateRenderer-v1.0.0/MessageTemplateRenderer.xcframework.zip",
+            checksum: "367e7971c6be6febd28a5a2149304220cf5869194459c183735c13bff7ce3f1d"
+        ),
+        .target(
+            name: "SendbirdUIMessageTemplate",
+            dependencies: [.target(name: "MessageTemplateRenderer")],
+            path: "Sources/SendbirdUIMessageTemplate"
         )
     ]
 )
