@@ -55,8 +55,9 @@ def _db_close_keeps_pointer(path, text, lines, code):
         # 저장 핸들이다 (chat-ios #1891 Damon 리뷰).
         sig = "\n".join(code[f[0]:f[1] + 1]).split("{", 1)[0]
         # `guard let database = database`, `if let db = handle`처럼 `self.` 없이 매개변수를 꺼냈으면 닫는 것은 넘겨받은 핸들이다
-        # (desk-ios #107 Damon 리뷰)
-        if bind and not bind.group(1) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(bind.group(2)) + r"\s*:", sig):
+        # (desk-ios #107 Damon 리뷰). 다만 `sqlite3_close(self.database)`로 닫으면 닫는 것은 저장 프로퍼티다
+        # (chat-ios #1891, ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰).
+        if bind and not bind.group(1) and "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(bind.group(2)) + r"\s*:", sig):
             continue
         if not bind and "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(arg) + r"\s*:", sig):
             continue

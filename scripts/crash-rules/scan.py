@@ -277,13 +277,14 @@ def rule_covers(r, path):
                                                  or re.search(ROOT_SKIP, path) or re.search(GENERATED_SKIP, path))
 
 
-def run_rule(r, path, text, lines, code):
+def run_rule(r, path, text, lines, code, root=None):
     hits = []
     if not rule_covers(r, path):
         return hits
     if "check" in r:
         # check와 regex가 함께 있으면 check를 쓴다. regex는 SwiftLint로 옮길 때만 쓴다(INPUT-09).
-        hits = list(r["check"](path, text, lines, code))
+        # repo를 표시한 규칙(TWICE-02)은 다른 파일의 선언을 찾도록 repo 루트도 받는다.
+        hits = list(r["check"](path, text, lines, code, root=root) if r.get("repo") else r["check"](path, text, lines, code))
     elif "regex" in r:
         rx = re.compile(r["regex"])
         src = lines if r.get("raw") else code
@@ -657,7 +658,7 @@ def scope_filter(root, touched, base=None, rules=(), hits=None):
                     lines = r.stdout.split("\n")
                     code = _cached_strip(os.path.join(root, h["file"]), r.stdout, lines) if h["file"].endswith(".swift") else lines
                     notes = directive_lines(h["file"], r.stdout, lines)
-                    for n, msg, *_ in run_rule(by_id[h["rule"]], h["file"], r.stdout, lines, code):
+                    for n, msg, *_ in run_rule(by_id[h["rule"]], h["file"], r.stdout, lines, code, root):
                         # base에서 억제 주석으로 꺼 둔 위반은 base에 없던 것으로 본다
                         if 0 < n <= len(lines) and not suppressed(notes, n, h["rule"]):
                             texts[(lines[n - 1].strip(), _msg_key(msg))] += 1
@@ -822,7 +823,7 @@ def scan(root, rules, only_files=None):
         for r in rules:
             # check는 (줄, 메시지)나 (줄, 메시지, 기대는 다른 줄들)이나 (줄, 메시지, 기대는 다른 줄들, 구분 키)를 낸다.
             # 구분 키는 줄 글자가 같아도 다른 위반(예: 두 타입의 같은 이름 static var)을 기준 목록에서 나누는 값이다.
-            for n, msg, *rest in run_rule(r, path, text, lines, code):
+            for n, msg, *rest in run_rule(r, path, text, lines, code, root):
                 also = rest[0] if rest else ()
                 key = rest[1] if len(rest) > 1 else None
                 if suppressed(notes, n, r["id"]):

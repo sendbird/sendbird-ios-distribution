@@ -114,8 +114,9 @@ def _same_string(r, aliases):
     return r
 
 
-# 치환 줄을 감싼 블록이 이 머리로 시작하면, 블록이 끝난 뒤에도 같은 변수의 치환 전 범위다.
-_PASS_HEAD = re.compile(r"^\s*(?:\}\s*)?(?:else\b|if\b|do\b|while\b|repeat\b|switch\b|catch\b|for\b)")
+# 치환 줄을 감싼 블록이 이 머리로 시작하면, 블록이 끝난 뒤에도 같은 변수의 치환 전 범위다. guard의 else 블록도 같은 함수
+# 안의 블록이라 그 안의 try가 던진 오류는 바깥 do의 catch로 간다 (sendbird-ios-distribution #151 Damon 리뷰).
+_PASS_HEAD = re.compile(r"^\s*(?:\}\s*)?(?:else\b|if\b|guard\b|do\b|while\b|repeat\b|switch\b|catch\b|for\b)")
 
 
 def _block_head(code, a, c):
@@ -128,9 +129,9 @@ def _block_head(code, a, c):
     return h
 
 
-def _enclosing_do(code, j, k):
-    """j줄 k열을 감싼 블록을 안쪽부터 거슬러 올라가 do 블록을 찾는다. 찾으면 그 do 안에서 더 들어간 블록 수를, 함수나 클로저를
-    먼저 만나면 None을 돌려준다. 그 자리의 throw는 do의 catch로 간다."""
+def _enclosing_dos(code, j, k):
+    """j줄 k열을 감싼 do 블록들을 안쪽부터 낸다. 각각 (그 do 안에서 더 들어간 블록 수, do의 `{` 줄, 열)이다. 함수나 클로저를
+    만나면 멈춘다. 그 자리의 throw는 받는 catch가 있는 do로 간다."""
     bal, n = 0, 0
     for a in range(j, max(-1, j - 300), -1):
         s = code[a][:k] if a == j else code[a]
@@ -143,16 +144,64 @@ def _enclosing_do(code, j, k):
                     continue
                 head = _block_head(code, a, c)
                 if re.match(r"\s*(?:\}\s*)?do\b", head):
-                    return n
-                if not _PASS_HEAD.match(head):
-                    return None
+                    yield n, a, c
+                elif not _PASS_HEAD.match(head):
+                    return
                 n += 1
-    return None
+
+
+def _catch_clauses(code, a, c):
+    """a줄 c열의 `{`로 여는 do 블록에 이어지는 catch들의 패턴(`catch`와 `{` 사이의 글자)."""
+    for _ in range(20):
+        e, ec = _block_close(code, a, c + 1)
+        if e >= len(code):
+            return
+        line, off = e, ec + 1
+        while line < len(code) and not code[line][off:].strip() and line - e < 3:
+            line, off = line + 1, 0
+        if line >= len(code):
+            return
+        m = re.match(r"\s*catch\b([^{]*)\{", code[line][off:])
+        if not m:
+            return
+        yield m.group(1)
+        a, c = line, off + m.end() - 1
+
+
+def _do_catches_all(code, a, c):
+    """a줄 c열의 `{`로 여는 do 블록 뒤에 모든 오류를 받는 catch(`catch {`, `catch let error {`, `catch _ {`)가 있는지.
+    catch가 없거나 `catch E.a`처럼 일부만 받으면 나머지 오류는 바깥으로 나간다."""
+    return any(re.fullmatch(r"\s*(?:(?:let|var)\s+\w+|_)?\s*", cl) for cl in _catch_clauses(code, a, c))
+
+
+def _do_receives(code, a, c, val):
+    """a줄 c열의 do 블록의 catch 가운데 하나가 던진 값 val을 받는지. catch가 없으면 받지 않는다. `catch E.b`,
+    `catch E.a, E.b`처럼 enum case만 적은 catch는 val이 그 case(`E.a`, `E.a(1)`)일 때만 받는다. val이나 catch의 모양을
+    모르면 받는다고 본다 (desk-ios #107 Damon 리뷰)."""
+    v = re.fullmatch(r"([\w.]+\.[a-z_]\w*)(?:\(.*\))?", val or "", re.S)
+    for cl in _catch_clauses(code, a, c):
+        pats, depth, cur = [], 0, ""
+        for ch in cl:
+            depth += ch in "(["
+            depth -= ch in ")]"
+            if ch == "," and depth == 0:
+                pats.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        pats = [re.sub(r"\(.*\)$", "", p.strip(), flags=re.S) for p in pats + [cur]]
+        if v and cl.strip() and all(re.fullmatch(r"[\w.]+\.[a-z_]\w*", p) for p in pats):
+            if any(p == v.group(1) or p.endswith("." + v.group(1)) or v.group(1).endswith("." + p) for p in pats):
+                return True
+            continue
+        return True
+    return False
 
 
 def _try_leaves(code, j, k, i, ci):
-    """j줄 k열의 try가 i줄 ci열(치환한 자리)을 감싼 do까지 오류를 내보내는지. 그 사이에 연 안쪽 do는 오류를 받고, 클로저 안의
-    try는 클로저가 불릴 때 던지므로 내보내지 않는다 (uikit-ios #1535 Damon 리뷰)."""
+    """j줄 k열의 try가 i줄 ci열(치환한 자리)을 감싼 do까지 오류를 내보내는지. 그 사이에 연 안쪽 do가 모든 오류를 받으면
+    내보내지 않고, 클로저 안의 try는 클로저가 불릴 때 던지므로 내보내지 않는다 (uikit-ios #1535 Damon 리뷰). catch가 없거나
+    일부 오류만 받는 안쪽 do는 나머지를 바깥으로 내보낸다 (chat-ios #1891, ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰)."""
     bal = 0
     for a in range(j, i - 1, -1):
         s = code[a][:k] if a == j else code[a]
@@ -165,7 +214,10 @@ def _try_leaves(code, j, k, i, ci):
                     bal -= 1
                     continue
                 head = _block_head(code, a, c)
-                if re.match(r"\s*(?:\}\s*)?do\b", head) or not _PASS_HEAD.match(head):
+                if re.match(r"\s*(?:\}\s*)?do\b", head):
+                    if _do_catches_all(code, a, c):
+                        return False
+                elif not _PASS_HEAD.match(head):
                     return False
     return True
 
@@ -184,11 +236,13 @@ def _block_close(code, a, col):
     return len(code), 0
 
 
-def _rebinds(code, a, j, k, name):
+def _rebinds(code, a, j, k, name, target=None):
     """a줄에 선언한 바깥 이름을 j줄 k열을 감싼 블록이 다시 묶는지. 클로저 매개변수(`{ alias in`), 캡처 목록의
     `[alias = other]`, 안쪽 함수의 매개변수, `for alias in`은 다른 객체를 묶는다
-    (chat-ios #1891, auth-ios #234, uikit-ios #1535, sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰)."""
+    (chat-ios #1891, auth-ios #234, uikit-ios #1535, sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰).
+    캡처 목록의 `[alias = alias]`와 `[alias = target]`은 같은 객체를 다시 묶으므로 그대로 별칭이다 (uikit-ios #1535 Codex 리뷰)."""
     bal, n = 0, re.escape(name)
+    same = {name} | ({target} if target else set())
     for b in range(j, a, -1):
         s = code[b][:k] if b == j else code[b]
         for c in range(len(s) - 1, -1, -1):
@@ -198,9 +252,17 @@ def _rebinds(code, a, j, k, name):
                 if bal:
                     bal -= 1
                     continue
+                # 클로저 머리는 `{` 다음 줄의 `alias in`이나 여러 줄로 쓴 캡처 목록 `[` / `alias = other` / `] _ in`일 수 있다.
+                # `{` 뒤가 비었거나 캡처 목록이 닫히지 않았으면 다음 줄을 이어 읽는다 (chat-ios #1891, uikit-ios #1535 Codex 리뷰).
+                hdr, x = code[b][c + 1:], b
+                while x + 1 < len(code) and x - b < 3 and (not hdr.strip() or hdr.count("[") > hdr.count("]")):
+                    x += 1
+                    hdr += " " + code[x]
                 cl = re.match(r"\s*(\[[^\]]*\])?\s*(\(?[\w\s,:?!.\[\]<>]*\)?)\s*(?:async\s*)?(?:throws\s*)?(?:->\s*[\w?.]+\s*)?\bin\b",
-                              code[b][c + 1:])
-                if cl and (re.search(r"\b" + n + r"\s*=", cl.group(1) or "") or re.search(r"\b" + n + r"\b", cl.group(2))):
+                              hdr)
+                cap = re.search(r"\b" + n + r"\s*=\s*([^,\]]*)", (cl.group(1) or "") if cl else "")
+                if cl and ((cap and re.sub(r"^self\.", "", cap.group(1).strip()) not in same) or
+                           re.search(r"\b" + n + r"\b", cl.group(2))):
                     return True
                 head = _block_head(code, b, c)
                 f = re.match(r"\s*for\s+(?:case\s+)?(.*?)\s+in\b", head)
@@ -257,7 +319,7 @@ def _replace_then_old_range(path, text, lines, code):
                  for x in [alias.search(code[a])] if x and x.group(1) != x.group(2)]
 
         def aliases_before(j, k):
-            return {n: t for a, e, n, t in decls if a < j and (j, k) < e and not _rebinds(code, a, j, k, n)}
+            return {n: t for a, e, n, t in decls if a < j and (j, k) < e and not _rebinds(code, a, j, k, n, t)}
         recv = _same_string(_receiver(l, m.start()), aliases_before(i, m.start()))
         bind = re.compile(r"(?:\b(?:let|var)\s+|(?<![\w.])(?=\w+\s*=[^=]))" + name + r"\b\s*(?::[^=]*)?=(?!=)")
         use = re.compile(r"\.(addAttribute|addAttributes|setAttributes)\(.*range:\s*" + name + r"\.range\b")
@@ -323,11 +385,20 @@ def _replace_then_old_range(path, text, lines, code):
                     # 치환한 경로에서 조건 없이 도는 return, throw는 그 뒤의 사용에 닿지 않는다. break, continue는 그 반복문이나
                     # switch 끝으로 간다. 더 깊은 블록(`guard ok else { return }`) 안의 것은 조건부라 보지 않는다
                     # (uikit-ios #1535 Damon 리뷰).
+                    # throw는 던진 값을 받는 catch가 있는 가장 안쪽 do로 간다. `throw E.a`를 `catch E.b`만 있는 do는 받지
+                    # 못해 오류가 바깥으로 나가고, 받는 do가 함수 안에 없으면 return처럼 함수를 끝낸다 (desk-ios #107 Damon 리뷰).
+                    catcher = None
                     if t == "throw":
-                        # 치환한 뒤 던지면 조건 안의 throw라도 do의 catch는 치환한 뒤에 닿는다 (ai-agent-ios #1077 Damon 리뷰)
+                        val = re.match(r"throw\s+([\w.]+(?:\([^()]*\))?)", line[k:])
+                        catcher = next((x for x in _enclosing_dos(code, j, k)
+                                     if _do_receives(code, x[1], x[2], val.group(1) if val else None)), None)
+                    if catcher is not None and _try_leaves(code, j, k, i, m.start()):
+                        # 치환한 뒤 던지면 조건 안의 throw라도 do의 catch는 치환한 뒤에 닿는다 (ai-agent-ios #1077 Damon 리뷰).
+                        # 모든 오류를 받는 안쪽 do나 저장한 클로저 안의 throw는 바깥 catch로 가지 않는다
+                        # (ai-agent-ios #1078, uikit-ios #1535 Codex 리뷰).
                         tried = True
                     if depth <= floor:
-                        n = _enclosing_do(code, j, k) if t == "throw" else None
+                        n = catcher[0] if catcher is not None else None
                         if n is not None:
                             # do 안의 throw는 catch로 가서 함수가 이어진다. 그 do 블록이 끝날 때까지만 건너뛰고, catch와 그 뒤는
                             # 치환한 뒤의 경로로 본다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1078 Damon 리뷰).

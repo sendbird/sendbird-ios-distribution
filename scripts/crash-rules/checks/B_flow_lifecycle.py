@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # 묶음 B: 콜백 두 번 호출(twice), 교착과 메인 멈춤(lock), 해제 중인 객체 사용(teardown).
-import re
+import os, re
 
 # 제외 경로는 scan.py 기본값(테스트, repo 맨 위 샘플과 도구 폴더, 생성 코드)을 그대로 쓴다.
 
@@ -306,6 +306,13 @@ def _is_value_of(code, thrown, name):
     """thrown이 name 타입의 값인지. `name(…)`으로 만들었거나 같은 파일의 `enum name`에 선언한 case(`name.a`, `name.a(…)`)일 때만
     그렇다고 본다. `name.Nested()`는 안쪽의 다른 타입이고 `name.wrapped`는 다른 오류를 담은 static 멤버일 수 있다
     (chat-ios #1891, auth-ios #234 Damon 리뷰)."""
+    # 같은 파일의 `typealias Alias = Failure`는 가리키는 타입으로 바꿔 본다. `throw Alias.a`와 `throw Failure.a`를
+    # `catch is Alias`가 받는다 (sendbird-ios-distribution #151 Damon 리뷰).
+    for al in re.finditer(r"\btypealias\s+(\w+)\s*=\s*([\w.]+)", "\n".join(code)):
+        if name == al.group(1):
+            name = al.group(2)
+        if re.match(re.escape(al.group(1)) + r"\b", thrown):
+            thrown = al.group(2) + thrown[len(al.group(1)):]
     if re.fullmatch(re.escape(name) + r"\s*\(.*\)", thrown, re.S):
         return True
     m = re.fullmatch(re.escape(name) + r"\.(\w+)(?:\(.*\))?", thrown, re.S)
@@ -314,9 +321,76 @@ def _is_value_of(code, thrown, name):
     # 검사는 파일 하나씩 한다. 이 파일에 name 타입의 선언이 없으면 다른 파일의 enum일 수 있어 case를 확인하지 못한다. 그때는
     # `name.a`를 그 타입의 값으로 본다 (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078, sendbird-ios-distribution #151,
     # desk-ios #107 Damon 리뷰).
-    if not re.search(r"\b(?:enum|struct|class|actor|typealias)\s+" + re.escape(name.split(".")[-1]) + r"\b", "\n".join(code)):
+    joined = "\n".join(code)
+    if not re.search(r"\b(?:enum|struct|class|actor|typealias)\s+" + re.escape(name.split(".")[-1]) + r"\b", joined):
+        # 다만 이 파일의 `extension name`에 선언한 static 멤버(`static let wrapped: Error = Other.a`)는 case가 아니라 다른 오류를
+        # 담을 수 있는 멤버다 (uikit-ios #1535 Codex 리뷰).
+        if any(re.search(r"\bstatic\s+(?:let|var|func)\s+" + re.escape(m.group(1)) + r"\b", block)
+               for block in _extension_blocks(joined, name.split(".")[-1])):
+            return False
+        # repo의 다른 파일에서 그 타입을 찾으면 그 선언을 따른다. 거기서 static 멤버로 선언했으면 case가 아니고, case로 선언한
+        # 것만 그 타입의 값이다 (sendbird/ios-toolbox #26, ai-agent-ios #1077, #1078 Kai 리뷰). repo에 선언이 없으면(다른 모듈의
+        # 타입) 지금처럼 그 타입의 값으로 본다.
+        found = _type_members(name.split(".")[-1])
+        if found and found[0]:
+            return m.group(1) not in found[2] and m.group(1) in found[1]
         return True
     return m.group(1) in _enum_cases(code, name)
+
+
+# 다른 파일의 타입 선언을 찾을 repo 루트. scan.py가 TWICE-02를 부를 때만 넘긴다(_check_leave_before_enter).
+_REPO = {"root": None}
+_REPO_FILES, _TYPE_MEMBERS = {}, {}
+
+
+def _repo_swift(root):
+    """root 아래 Swift 파일 내용들. 루트마다 한 번만 읽는다."""
+    if root not in _REPO_FILES:
+        out = []
+        for d, dirs, files in os.walk(root):
+            dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+            for f in sorted(files):
+                if f.endswith(".swift"):
+                    try:
+                        out.append(open(os.path.join(d, f), encoding="utf-8", errors="ignore").read())
+                    except OSError:
+                        pass
+        _REPO_FILES[root] = out
+    return _REPO_FILES[root]
+
+
+def _type_members(name):
+    """repo의 Swift 파일에서 타입 name의 (선언이 있는지, enum case 이름들, 타입 본문과 extension의 static 멤버 이름들).
+    repo 루트를 모르면 None."""
+    root = _REPO["root"]
+    if not root:
+        return None
+    if (root, name) not in _TYPE_MEMBERS:
+        found, cases, statics = False, set(), set()
+        decl = re.compile(r"\b(?:enum|struct|class|actor)\s+" + re.escape(name) + r"\b")
+        for text in _repo_swift(root):
+            if name not in text:
+                continue
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", lambda x: re.sub(r"[^\n]", " ", x.group(0)), text, flags=re.S).split("\n")
+            joined = "\n".join(code)
+            if decl.search(joined):
+                found = True
+                cases |= _enum_cases(code, name)
+            for block in _extension_blocks(joined, name, "extension|enum|struct|class|actor"):
+                statics |= set(re.findall(r"\bstatic\s+(?:let|var|func)\s+(\w+)", block))
+        _TYPE_MEMBERS[(root, name)] = (found, cases, statics)
+    return _TYPE_MEMBERS[(root, name)]
+
+
+def _extension_blocks(joined, name, kinds="extension"):
+    """joined 안의 `extension name` 블록 본문들. kinds에 enum, class 등을 더하면 그 선언의 본문도 낸다."""
+    for x in re.finditer(r"\b(?:" + kinds + r")\s+" + re.escape(name) + r"\b[^{]*\{", joined):
+        depth, p = 1, x.end()
+        while p < len(joined) and depth:
+            depth += joined[p] == "{"
+            depth -= joined[p] == "}"
+            p += 1
+        yield joined[x.end():p]
 
 
 def _catches_all(code, o, thrown=None):
@@ -613,7 +687,16 @@ def _reaches(code, en, at, b, e, ok=None):
 
 
 # DispatchGroup 에서 enter 보다 먼저 나오는 leave (조기 종료 분기에서 enter 없이 leave)
-def _check_leave_before_enter(path, text, lines, code):
+def _check_leave_before_enter(path, text, lines, code, root=None):
+    # 다른 파일의 타입 선언은 root 아래에서 찾는다(_type_members). 이 규칙을 도는 동안만 쓴다.
+    _REPO["root"] = root
+    try:
+        return list(_leave_before_enter(code))
+    finally:
+        _REPO["root"] = None
+
+
+def _leave_before_enter(code):
     for name, s, b, e in _functions(code):
         body = range(b, e + 1)
         first_enter, enters = {}, {}
@@ -1025,7 +1108,7 @@ RULES = [
     # actor 대기자 보관소나 한 번만 불리는 callback 이라 오탐이 95%였다. 리뷰와 agent 규칙으로 본다.
     # DispatchGroup.leave()가 같은 함수의 enter()보다 먼저 나오는 곳
     {"id": "TWICE-02", "type": "twice", "level": "error",
-     "title": "DispatchGroup.leave()가 enter()보다 먼저 나옴", "check": _check_leave_before_enter},
+     "title": "DispatchGroup.leave()가 enter()보다 먼저 나옴", "check": _check_leave_before_enter, "repo": True},
     # handler를 목록에 append한 뒤 직접 부르고 목록에서 빼지 않는 곳
     {"id": "TWICE-03", "type": "twice", "level": "warning",
      "title": "목록에 넣은 handler를 직접 부르고 목록에 남김", "check": _check_append_then_call},

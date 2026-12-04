@@ -148,7 +148,10 @@ class Blocks:
             return set()
         _, fl, fc = fn[-1]
         k = fl
-        while k > 0 and fl - k < 15 and not re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(", self.code[k]):
+        # 선언이 몇 줄이든 func, init 머리까지 올라간다. 앞 블록의 중괄호에 닿으면 멈춘다 (auth-ios #234, ai-agent-ios #1077
+        # Kai 리뷰와 같은 모양: 매개변수를 한 줄에 하나씩 쓰면 15줄 창 밖의 첫 매개변수를 놓쳤다).
+        while k > 0 and not re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(", self.code[k]) \
+                and not re.search(r"[{}]", self.code[k - 1]):
             k -= 1
         sig = "\n".join(self.code[k:fl] + [self.code[fl][:fc]])
         fo, at = self.offsets[fl] + fc, self.offsets[i] + c
@@ -168,25 +171,60 @@ class Blocks:
         return out
 
     def _in_signature(self, start):
-        """joined의 start가 func, init, subscript 선언의 매개변수 목록 안인지."""
-        seg = self.joined[max(0, start - 400):start + 1]
-        last = None
-        for last in re.finditer(r"\b(?:func\s+[^\s(<]+|init\s*[?!]?|subscript)\s*(?:<[^>]*>)?\s*\(", seg):
-            pass
-        return bool(last) and not re.search(r"[{}]", seg[last.end():])
+        """joined의 start가 func, init, subscript 선언의 매개변수 목록 안인지. start를 감싼 `(`를 괄호 짝으로 찾고 그 앞이
+        선언 머리인지 본다. 매개변수가 많아 선언이 길어도 뒤쪽 매개변수를 놓치지 않는다 (auth-ios #234, ai-agent-ios #1077 Kai 리뷰)."""
+        depth, p = 0, start + 1
+        while p > 0:
+            p -= 1
+            ch = self.joined[p]
+            if ch in ")]}":
+                depth += 1
+            elif ch in "([{":
+                if depth:
+                    depth -= 1
+                elif ch == "(":
+                    break
+                else:
+                    return False          # 블록이나 배열 안이다
+        else:
+            return False
+        head = self.joined[max(0, p - 300):p + 1]
+        return bool(re.search(r"\b(?:func\s+[^\s(<]+|init\s*[?!]?|subscript)\s*(?:<[^>]*>)?\s*\($", head))
 
     def _decl_scope(self, start, end):
         """joined의 start에 있는 let, var 선언이 유효한 블록 (여는 자리, 닫는 자리). `if let a = …`, `while let`처럼 조건의
         바인딩은 이어지는 블록 안에서만 유효하고, 그 밖의 선언은 감싼 가장 안쪽 블록이 끝날 때까지 유효하다
         (chat-ios #1891 Damon 리뷰)."""
         ls = self.joined.rfind("\n", 0, start) + 1
-        pre = self.joined[ls:start]
-        if re.search(r"\b(?:if|while)\b[^{}]*$", pre) or (not pre.strip() and self.joined[:ls].rstrip().endswith(",")):
-            k = self.joined.find("{", end)
+        stmt = self.joined[ls:start]
+        # 조건을 여러 줄로 쓰면 쉼표로 끝나는 앞줄을 거슬러 올라가 문의 머리(if, while, guard)를 찾는다. guard에서 꺼낸 이름은
+        # else 블록이 아니라 감싼 블록이 끝날 때까지 유효하다 (auth-ios #234, ai-agent-ios #1077, sendbird-ios-distribution #151
+        # Damon 리뷰).
+        for _ in range(10):
+            if re.search(r"\b(?:if|while|guard)\b", stmt) or not self.joined[:ls].rstrip().endswith(","):
+                break
+            ls = self.joined.rfind("\n", 0, ls - 1) + 1
+            stmt = self.joined[ls:start]
+        if re.search(r"\b(?:if|while)\b[^{}]*$", stmt):
+            k = self._body_brace(end)
             if k in self.close:
                 return k, self.close[k]
         enc = [p for p in self.pairs if p[0] < start < p[1]]
         return max(enc) if enc else (-1, len(self.joined))
+
+    def _body_brace(self, end):
+        """joined의 end 뒤에서 괄호 밖의 첫 `{` 자리. `if let a = qs.first(where: { … }) {`처럼 조건 안 클로저의 중괄호는
+        건너뛰고 if 본문을 찾는다 (auth-ios #234 Damon 리뷰)."""
+        depth = 0
+        for p in range(end, len(self.joined)):
+            ch = self.joined[p]
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            elif ch == "{" and depth <= 0:
+                return p
+        return -1
 
     def _type_at(self, at):
         """at 자리를 감싼 가장 안쪽 타입이나 extension의 이름(마지막 부분). 없으면 None."""
