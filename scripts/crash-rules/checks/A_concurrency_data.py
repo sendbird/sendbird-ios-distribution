@@ -58,9 +58,18 @@ class Blocks:
         # 타입에 선언한 큐다 (auth-ios #234, ai-agent-ios #1077, #1078 Damon 리뷰).
         close = dict(pairs)
         self.type_spans = []
-        for m in re.finditer(r"\b(?:class|struct|enum|actor|extension)\s+(?!func\b|var\b|let\b)([\w.]+)[^{;]*\{", joined):
+        # 같은 파일의 `class C: A`에서 C의 부모 A. C 안에서 부르는 큐가 C에 없으면 A에 선언한 큐다
+        # (sendbird-ios-distribution #151 Damon 리뷰).
+        self.supers = {}
+        # 이름은 바깥 타입까지 붙인 전체 경로다. A.State와 B.State를 한 타입으로 보지 않는다 (desk-ios #107 Damon 리뷰).
+        for m in re.finditer(r"\b(class|struct|enum|actor|extension)\s+(?!func\b|var\b|let\b)([\w.]+)"
+                             r"(?:\s*<[^>{]*>)?(?:\s*:\s*([\w.]+))?[^{;]*\{", joined):
             o = m.end() - 1
-            self.type_spans.append((m.group(1).split(".")[-1], o, close.get(o, len(joined))))
+            parent = self._type_at(o)
+            name = (parent + "." if parent else "") + m.group(2)
+            self.type_spans.append((name, o, close.get(o, len(joined))))
+            if m.group(1) == "class" and m.group(3):
+                self.supers[name] = m.group(3)
         self.queues = []  # (이름, 감싼 블록의 여는 자리, 닫는 자리, concurrent인지, 선언한 타입)
         for m in re.finditer(r"\b(?:let|var)\s+(\w+)\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\(((?:[^()]|\([^()]*\))*)\)", joined):
             enc = [p for p in pairs if p[0] < m.start() < p[1]]
@@ -101,13 +110,17 @@ class Blocks:
                                 head = code[k].split("{")[0]
                                 break
                     # `A.queue.async`나 `a.queue.async`처럼 큐 이름 앞에 붙은 이름 (sendbird-ios-distribution #151 Damon 리뷰)
-                    qual = re.search(r"(?<![\w.])(\w+)\s*\??\.\w+\s*\??\.(?:a?sync|asyncAfter|addOperation)\b[^{]*$", head)
+                    qual = re.search(r"(?<![\w.])((?:\w+\.)*\w+)\s*\??\.\w+\s*\??\.(?:a?sync|asyncAfter|addOperation)\b[^{]*$", head)
+                    # 한정하지 않은 큐 이름을 매개변수나 지역 변수가 가리면 그 이름은 프로퍼티의 큐가 아니다
+                    # (uikit-ios #1535, ai-agent-ios #1077, #1078 Damon 리뷰).
+                    hidden = set() if qual else self._hidden(stack, heads, i, c)
                     kind = self._kind(head, stack, prev if head is not prev else "",
-                                      self._concurrent_at(i, c, qual.group(1) if qual else None), self.queue_names)
+                                      self._concurrent_at(i, c, qual.group(1) if qual else None), self.queue_names - hidden,
+                                      hidden)
                     stack.append(kind)
                     ev.append((c, "push", kind))
-                    heads.append(head)
-                    hev.append((c, "push", head))
+                    heads.append((head, i, c))
+                    hev.append((c, "push", (head, i, c)))
                 elif ch == "}":
                     if stack:
                         stack.pop()
@@ -125,6 +138,24 @@ class Blocks:
             if line.strip():
                 prev = line
 
+    def _hidden(self, stack, heads, i, c):
+        """i줄 c열을 감싼 가장 안쪽 함수의 매개변수나, 그 함수 안에서 앞서 선언한 지역 변수가 가리는 큐 프로퍼티 이름."""
+        fn = [h for k, h in zip(stack, heads) if k in ("func", "func_actor", "init")]
+        if not fn or not self.queue_names:
+            return set()
+        _, fl, fc = fn[-1]
+        k = fl
+        while k > 0 and fl - k < 15 and not re.search(r"\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(", self.code[k]):
+            k -= 1
+        sig = "\n".join(self.code[k:fl] + [self.code[fl][:fc]])
+        body = "\n".join([self.code[fl][fc:]] + self.code[fl + 1:i] + ([self.code[i][:c]] if i > fl else []))
+        out = set()
+        for n in self.queue_names:
+            if re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(n) + r"\s*:", sig) or re.search(
+                    r"\b(?:let|var)\s+" + re.escape(n) + r"\b(?!\s*(?::[^=\n]*)?=\s*DispatchQueue\s*\()", body):
+                out.add(n)
+        return out
+
     def _type_at(self, at):
         """at 자리를 감싼 가장 안쪽 타입이나 extension의 이름(마지막 부분). 없으면 None."""
         enc = [t for t in self.type_spans if t[1] < at < t[2]]
@@ -136,15 +167,24 @@ class Blocks:
         concurrent로 본다. `A.queue`나 `a.queue`처럼 다른 이름을 붙여 부르면(qual) 쓰는 자리가 아니라 A나 a의 타입에 선언한 큐를
         따르고, 타입을 모르면 그 이름의 선언 중 하나라도 concurrent일 때 concurrent로 본다."""
         at = self.offsets[i] + c
+        if qual and qual.startswith("self."):
+            qual = qual[5:]
         owner, other = self._type_at(at), qual not in (None, "self", "Self")
+
+        def full(t):
+            hit = {n for n, _, _ in self.type_spans if n == t or n.endswith("." + t)}
+            return hit.pop() if len(hit) == 1 else None
         if other:
-            names = {t[0] for t in self.type_spans}
-            if qual in names:
-                owner = qual
-            else:
+            owner = full(qual)
+            if owner is None:
                 m = re.search(r"\b(?:let|var)\s+" + re.escape(qual) + r"\s*(?::\s*([\w.]+)|=\s*([\w.]+)\s*\()", self.joined)
-                t = (m.group(1) or m.group(2)).split(".")[-1] if m else None
-                owner = t if t in names else None
+                owner = full(m.group(1) or m.group(2)) if m else None
+        # 그 타입에 큐 선언이 없으면 같은 파일의 부모 클래스를 거슬러 올라간다 (sendbird-ios-distribution #151 Damon 리뷰)
+        seen = set()
+        while owner is not None and owner not in seen and not any(q[4] == owner for q in self.queues) \
+                and owner in self.supers:
+            seen.add(owner)
+            owner = full(self.supers[owner])
         out = set()
         for name in {q[0] for q in self.queues}:
             decls = [q for q in self.queues if q[0] == name]
@@ -164,15 +204,19 @@ class Blocks:
         return out
 
     @staticmethod
-    def _kind(head, stack, prev="", concurrent=(), queues=()):
+    def _kind(head, stack, prev="", concurrent=(), queues=(), hidden=()):
         t = TASK_OPEN.search(head)
         if t:
             return "task_detached" if t.group(3) == "detached" else "task"
         named = re.search(r"(?<![\w.])(?:\w+\.)?(\w+)\s*\??\.(?:async|asyncAfter)\b[^{]*$", head)
         if (SYNC_OPEN.search(head) or (named and named.group(1) in queues)) and not re.search(r"\.global\s*\([^{]*$", head):
             q = re.search(r"\b(\w+)\s*\??\.(?:a?sync|asyncAfter|addOperation)\b[^{]*$", head)
+            # 매개변수나 지역 변수가 가린 큐 이름은 이름에 queue가 들어 있어도 어떤 큐인지 모른다
+            # (sendbird-ios-distribution #151 Damon 리뷰).
             # barrier는 `flags: .barrier`나 `flags: [.barrier, …]`로 쓴다 (chat-ios #1891 Damon 리뷰).
-            if not (q and q.group(1) in concurrent and not re.search(r"flags:\s*(?:\.barrier|\[[^\]]*\.barrier)", head)):
+            if q and q.group(1) in hidden:
+                pass
+            elif not (q and q.group(1) in concurrent and not re.search(r"flags:\s*(?:\.barrier|\[[^\]]*\.barrier)", head)):
                 return "sync"
         # 보호가 아닌 큐(global 큐, concurrent 큐의 일반 블록)로 넘긴 async 블록은 바깥 큐와 잠금 밖에서 돈다.
         # Task.detached처럼 바깥 보호와 actor를 잇지 않는다 (ai-agent-ios #1078 Codex 리뷰).
@@ -232,7 +276,7 @@ class Blocks:
                 hs.append(h)
             elif hs:
                 hs.pop()
-        names = {m.group(1) for h in hs for m in re.finditer(r"\b(\w+)\s*\??\.(?:a?sync|asyncAfter|addOperation)\b", h)}
+        names = {m.group(1) for h in hs for m in re.finditer(r"\b(\w+)\s*\??\.(?:a?sync|asyncAfter|addOperation)\b", h[0])}
         return {q[5] for q in self.queues if q[0] in names}
 
     def in_init(self, i, col=0):

@@ -43,16 +43,19 @@ def _db_close_keeps_pointer(path, text, lines, code):
         # deinit에서 닫으면 객체가 사라져 같은 객체가 닫힌 핸들을 다시 쓸 일이 없다 (ai-agent-ios #1077 Codex 리뷰)
         if re.search(r"\bdeinit\b", code[f[0]]):
             continue
-        # `func closeTemporary(_ database: OpaquePointer)`처럼 인자가 같은 이름이면 `self.` 없이 쓴 이름은 인자다.
-        # 저장 프로퍼티는 닫히지 않는다 (ai-agent-ios #1078 Codex 리뷰).
-        sig = "\n".join(code[f[0]:f[1] + 1]).split("{", 1)[0]
-        if "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(arg) + r"\s*:", sig):
-            continue
         prop = None
         # 조건의 binding은 첫 조건이 아니어도 된다(`guard isOpen, let db = self.database`, 여러 줄 조건 포함).
-        # `[^{]*?`로 조건의 앞부분을 건너뛴다 (ai-agent-ios #1078 Damon 리뷰).
+        # `[^{]*?`로 조건의 앞부분을 건너뛴다 (ai-agent-ios #1078 Damon 리뷰). 오른쪽이 `openTemporary()`처럼 호출이거나
+        # 멤버 접근이면 저장 프로퍼티를 꺼낸 것이 아니다 (ai-agent-ios #1077 Codex 리뷰).
         cond = r"\b(?:guard|if|while)\b(?:[^{]*?[\s,])?"
-        bind = re.search(cond + r"(?:let|var)\s+" + re.escape(arg) + r"\s*=\s*(?:self\.)?(\w+)\b", "\n".join(body))
+        bind = re.search(cond + r"(?:let|var)\s+" + re.escape(arg) + r"\s*=\s*(?:self\.)?(\w+)\b(?!\s*[(.\[])",
+                         "\n".join(body))
+        # `func closeTemporary(_ database: OpaquePointer)`처럼 인자가 같은 이름이면 `self.` 없이 쓴 이름은 인자다.
+        # 저장 프로퍼티는 닫히지 않는다 (ai-agent-ios #1078 Codex 리뷰). 다만 `let database = self.database`로 꺼냈으면 그 이름은
+        # 저장 핸들이다 (chat-ios #1891 Damon 리뷰).
+        sig = "\n".join(code[f[0]:f[1] + 1]).split("{", 1)[0]
+        if not bind and "self." not in m.group(0) and re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(arg) + r"\s*:", sig):
+            continue
         # 축약 binding(guard let database else, if let database {)은 바깥의 같은 이름을 꺼낸 것이라 지역 선언이 아니다
         own = re.sub("(" + cond + r")(?:let|var)\s+" + re.escape(arg) + r"\s*(?=else\b|\{|,)", r"\1", "\n".join(body))
         if bind:
