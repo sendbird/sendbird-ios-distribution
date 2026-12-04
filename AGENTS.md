@@ -118,7 +118,8 @@ These coupling rules are enforced by `s.dependency` lines, not by tooling — re
 - `SendbirdAIAgentMessenger` → `SendbirdAIAgentCore` is pinned **exactly** (`'1.13.0'`). Bump together.
 - `SendbirdAIAgentMessenger` → `SendbirdMarkdownUI` is `~> 1.1.0`, `SendbirdSplash` is `'1.0.0'` exact, `SendbirdNetworkImage` is `'1.0.0'` exact. Bumping any of these requires re-evaluating the Messenger pin.
 - `SendbirdMarkdownUI` → `SendbirdNetworkImage` is `~> 1.0`.
-- `SendbirdAIAgentCore` depends on the **public CocoaPods trunk** pods `MessageTemplateRenderer` (`>= 1.0.0, < 2.0`; `SendbirdUIMessageTemplate` `< 4.0` up to 1.24.4) and `SendbirdChatSDK` (`>= 4.39.15, < 5.0` in 1.24.4). Releasing a new Core version means re-checking those ranges against current trunk releases.
+- `SendbirdAIAgentCore` depends on the pods `MessageTemplateRenderer` (`>= 1.0.0, < 2.0`; `SendbirdUIMessageTemplate` `< 4.0` up to 1.24.4) and `SendbirdChatSDK` (`>= 4.39.15, < 5.0` in 1.24.4). Releasing a new Core version means re-checking those ranges against the versions in `Specs/` and on trunk.
+- CocoaPods trunk became read-only on 2026-12-02 and takes no new podspecs. New versions, `MessageTemplateRenderer` included, are published only to `Specs/` here. `MessageTemplateRenderer` has never been on trunk.
 
 ## SendbirdAIAgentCore: XCFramework download
 
@@ -156,7 +157,7 @@ These coupling rules are enforced by `s.dependency` lines, not by tooling — re
 | Zips | `MessageTemplateRenderer-v<version>` release: `MessageTemplateRenderer.xcframework.zip` (SwiftPM), `MessageTemplateRenderer.zip` (CocoaPods) |
 | SwiftPM | `MessageTemplateRenderer` binary target and product, updated by a PR the release opens |
 | SwiftPM, old import | `SendbirdUIMessageTemplate` product: a source target that only has `@_exported import MessageTemplateRenderer` (`Sources/SendbirdUIMessageTemplate/`), so `import SendbirdUIMessageTemplate` keeps building |
-| CocoaPods | `MessageTemplateRenderer` pod: `Specs/MessageTemplateRenderer/<version>/` via `private-spec-publisher.yml`, trunk by hand |
+| CocoaPods | `MessageTemplateRenderer` pod: `Specs/MessageTemplateRenderer/<version>/` via `private-spec-publisher.yml` (trunk is read-only) |
 | Package version | `tag-distribution.yml` there cuts the next `X.Y.Z` after the PR is merged |
 
 - `MessageTemplateRenderer` has no Sendbird SDK dependency. UIKit, SwiftUI and SendbirdAIAgentCore use it from 1.0.5 of this package (`from:`).
@@ -231,7 +232,7 @@ From `git log`:
 - **Two podspec copies per release.** Editing only the `Sources/<Pod>/<Pod>.podspec` does not change what consumers resolve. Always update the matching `Specs/<Pod>/<version>/<Pod>.podspec` and tag.
 - **Tag naming is enforced by `s.source[:tag]`.** Use `<PodName>-v<version>`, not bare `vX.Y.Z`. Mistyped tags silently break `pod install`.
 - **Messenger ↔ Core lockstep.** Because Messenger pins Core exactly, you cannot ship a Core-only fix without a Messenger release.
-- **Trunk dependency drift.** AIAgentCore's `SendbirdChatSDK` / `MessageTemplateRenderer` ranges must stay compatible with what's on CocoaPods trunk; bumping Core without re-checking can ship a podspec that fails to resolve.
+- **Dependency drift.** AIAgentCore's `SendbirdChatSDK` / `MessageTemplateRenderer` ranges must stay compatible with the versions in `Specs/` (and the older ones on trunk); bumping Core without re-checking can ship a podspec that fails to resolve.
 - **XCFramework asset must exist upstream.** The `prepare_command` URL is constructed from `s.version`; if the matching release in `sendbird/delight-ai-agent-core-ios` is missing or has the wrong asset name, `pod install` fails after the spec is published.
 - **`9.0` was rolled back.** History shows a `Release - 1.9.0` followed by a `rollback 1.9.0` commit and a re-cut `Release - 1.9.0`. Treat published versions as immutable and prefer a new patch over editing in place.
 - **`SendbirdSplash`'s module name is `Splash`, not `SendbirdSplash`.** Consumers `import Splash`. Renaming the module is a breaking change.
