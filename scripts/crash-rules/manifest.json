@@ -1,14 +1,14 @@
 {
  "source": "sendbird/ios-toolbox",
  "path": "CrashRules",
- "commit": "2ecdb97b419c77ccbaa58fd2573da2d98c636e0b",
+ "commit": "f539d458d564de5d2e6cffa91f984befe081c11b",
  "base": "origin/main",
  "files": {
   ".github/workflows/crash-rules.yml": "b20df17f0d239f6cb2fd93366ee9a4e1bcf9016c4e5561badbddb595a91935ac",
   "AGENTS.md#crash-rules": "e0d73d389279374ffe6b286438868b2cc80dee3aa912cdcc14f2fcbca0402e9d",
   "scripts/crash-rules/.gitignore": "046032151fe6113c18a8d7d9971c557e81129ca1ba244e5263d54b7e0e6f9643",
   "scripts/crash-rules/checks/A_concurrency_data.py": "180992f37c15ccfb7d06163d929d19490add7bfa323c31f5a77ed845dfd9249b",
-  "scripts/crash-rules/checks/B_flow_lifecycle.py": "59f8964041b704bdb62cf1a14e47591d2771bb45d4d3bf5d84c78d5b82958df3",
+  "scripts/crash-rules/checks/B_flow_lifecycle.py": "61b1fe319d902871204490196bde8bf718a979c89d8cd78249098f680edce562",
   "scripts/crash-rules/checks/C_ui.py": "cc560fa9db16ca24ff9b3350fc52b59d623c58d0f0eb97e9f7a76eb7e1217681",
   "scripts/crash-rules/checks/D_input.py": "94b264e32f743bd21d4d8411916e52e96d53e71ac27bb984eb720ef08760a7a3",
   "scripts/crash-rules/checks/E_memory_build_ops.py": "b339631f00ac9fb9031896efba943fcf656b075274cc0719dd4a99eb84f85dd0",

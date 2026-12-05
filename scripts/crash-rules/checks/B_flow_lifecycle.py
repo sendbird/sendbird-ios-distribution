@@ -1391,10 +1391,11 @@ RULES = [
     # UIImage?를 바로 돌려주는 함수가 디스크 읽기와 디코드를 함께 하는 곳
     {"id": "LOCK-04B", "type": "lock", "level": "warning",
      "title": "UIImage를 바로 돌려주는 캐시 조회가 디스크 읽기와 디코드를 동기로 함", "check": _check_sync_image_cache_get},
-    # copyCGImage로 영상 썸네일을 동기 생성하는 곳 (이미지 다운로드 callback 안은 뺌)
+    # copyCGImage로 영상 썸네일을 동기 생성하는 곳. 이미지 downloader의 `downloadImage(from:)`와 `downloadFile(from:)` 콜백 안은 뺀다.
+    # 두 콜백 모두 `DispatchQueue.global(qos: .userInitiated)`에서 돈다 (ai-agent-ios #1078 Codex 리뷰, uikit, v1, v2의 영상 썸네일).
     {"id": "LOCK-04C", "type": "lock", "level": "warning",
      "title": "영상 썸네일을 copyCGImage로 동기 생성", "regex": r"\.copyCGImage\(at:",
-     "unless": r"downloadImage\(from:", "context": 14},
+     "unless": r"download(?:Image|File)\(from:", "context": 14},
     # Thread.callStackSymbols 사용
     {"id": "LOCK-05A", "type": "lock", "level": "error",
      "title": "Thread.callStackSymbols 사용. 호출 스레드에서 수백 ms 동안 심볼을 해석",
