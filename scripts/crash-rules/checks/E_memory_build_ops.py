@@ -156,9 +156,29 @@ def _check_url_session(path, text, lines, code):
     if re.search(r"finishTasksAndInvalidate|invalidateAndCancel", text):
         return
     for i, l in enumerate(code):
-        if re.search(r"URLSession\(configuration:[^)]*\)\s*\.\s*(dataTask|downloadTask|uploadTask|data\(|download\(|upload\()", l) \
-                or re.search(r"\w+\s*:\s*URLSession\s*=\s*URLSession\(configuration:", l):
+        d = re.search(r"\w+\s*:\s*URLSession\s*=\s*URLSession\(configuration:", l)
+        # init의 기본 인자는 객체를 만들 때 한 번 만들어 그 객체의 요청이 함께 쓴다. 함수의 기본 인자처럼 부를 때마다 만들지 않는다
+        # (ai-agent-ios #1078 Codex 리뷰, 한 번 만들어 쓰는 이미지 downloader).
+        if d and _in_init_signature(code, i, d.start()):
+            d = None
+        if re.search(r"URLSession\(configuration:[^)]*\)\s*\.\s*(dataTask|downloadTask|uploadTask|data\(|download\(|upload\()", l) or d:
             yield i + 1, "부를 때마다 URLSession을 새로 만들고 invalidate하지 않습니다."
+
+
+def _in_init_signature(code, i, col):
+    """i줄 col열이 아직 닫히지 않은 `init(` 매개변수 목록 안인지. 여러 줄로 나눈 서명은 앞 8줄까지 본다."""
+    depth = 0
+    for k in range(i, max(-1, i - 9), -1):
+        line = code[k][:col] if k == i else code[k]
+        for j in range(len(line) - 1, -1, -1):
+            ch = line[j]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                if depth == 0:
+                    return bool(re.search(r"\binit\s*[?!]?\s*(?:<[^>]*>)?\s*$", line[:j]))
+                depth -= 1
+    return False
 
 
 # MEM-05: 원본 해상도로 이미지를 디코드 (다운샘플 없음)

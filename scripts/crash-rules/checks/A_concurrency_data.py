@@ -357,7 +357,10 @@ class Blocks:
         if re.search(r"\.(?:async|asyncAfter)\b[^{]*$", head) and not re.search(r"\.sync\b", re.split(r"[{}]", head)[-1]):
             return "async"
         if TYPE_OPEN.search(head) and not re.search(r"\bin\s*$", head):
-            if re.search(r"@MainActor", head) or re.match(r"\s*@MainActor\s*$", prev):
+            # `@MessengerSettingsStorageActor`처럼 직접 만든 global actor를 붙인 타입도 `@MainActor` 타입처럼 한 actor에서만 돈다.
+            # `@globalActor`는 global actor를 선언하는 표시라 격리가 아니다 (ai-agent-ios #1078 Codex 리뷰).
+            ga = r"@(?:MainActor|(?!globalActor\b)\w+Actor)\b"
+            if re.search(ga, head) or re.match(r"\s*" + ga + r"\s*$", prev):
                 return "type_main"
             if re.search(r"\bactor\b", head):
                 return "type_actor"
@@ -817,8 +820,10 @@ def _element_is_value(text, code, decl, base, members, root):
     """`base<members>[key]?.field`가 바꾸는 컬렉션의 원소가 값 타입인지. 원소 타입은 컬렉션 선언(`var items: [K: V]`)에서 읽고,
     이 파일에 없으면 repo에서 찾는다. `var next = items`처럼 다른 이름을 복사했으면 그 이름의 선언을 본다."""
     names = members.split(".")[1:]
+    recv = None
     if names:
         coll = names[-1]
+        recv = base
     else:
         src = re.search(r"\bvar\s+" + re.escape(base) + r"\s*(?::\s*(\[[^\]=]+\]))?\s*(?:=\s*(?:self\.)?([\w.]+)\s*$)?",
                         code[decl])
@@ -826,11 +831,16 @@ def _element_is_value(text, code, decl, base, members, root):
             return _is_value_name(text, root, _element_of(src.group(1)))
         if not (src and src.group(2)):
             return False
-        coll = src.group(2).split(".")[-1]
+        parts = src.group(2).split(".")
+        coll = parts[-1]
+        recv = parts[-2] if len(parts) > 1 else None
     pat = re.compile(r"\b(?:var|let)\s+" + re.escape(coll) + r"\s*:\s*(\[[^\]=\n]+\])")
     # 같은 이름의 컬렉션이 다른 타입에도 있으면, 바꾸는 줄을 가진 타입(같은 이름의 extension 포함)의 선언을 먼저 쓴다
-    # (ai-agent-ios #1078, chat-ios #1891 Damon 리뷰).
+    # (ai-agent-ios #1078, chat-ios #1891 Damon 리뷰). `other.items`처럼 다른 객체의 컬렉션이면 그 객체의 타입에서 찾고, 타입을
+    # 모르면 바꾸는 줄을 가진 타입의 같은 이름 컬렉션으로 판단하지 않는다 (ai-agent-ios #1077 Codex 리뷰).
     owner = _owner_type(code, decl)
+    if recv:
+        owner = _receiver_type(text, code, decl, owner, recv)
     if owner:
         for t in [text] + _repo_texts(root):
             for body in _type_bodies(t, owner):
@@ -842,6 +852,21 @@ def _element_is_value(text, code, decl, base, members, root):
         if x:
             return _is_value_name(text, root, _element_of(x.group(1)))
     return False
+
+
+def _receiver_type(text, code, i, owner, recv):
+    """i줄에서 쓴 `recv`의 타입 이름. 바꾸는 줄을 가진 타입의 프로퍼티 선언(`let recv: T`, `let recv = T(`)이나 i줄 앞의 매개변수,
+    지역 선언(`recv: T`)에서 읽고, 모르면 None."""
+    decl = re.compile(r"\b(?:let|var)\s+" + re.escape(recv) + r"\s*(?::\s*([A-Z][\w.]*)|=\s*([A-Z][\w.]*)\s*\()")
+    for body in (_type_bodies(text, owner) if owner else []):
+        x = decl.search(body)
+        if x:
+            return x.group(1) or x.group(2)
+    for k in range(i, -1, -1):
+        x = decl.search(code[k]) or re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(recv) + r"\s*:\s*([A-Z][\w.]*)", code[k])
+        if x:
+            return next(g for g in x.groups() if g)
+    return None
 
 
 def _owner_type(code, i):
