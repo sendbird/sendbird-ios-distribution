@@ -20,7 +20,64 @@ def _empty_picker_types(path, text, lines, code):
             back = "\n".join(code[max(0, i - 40):i])
             if re.search(r"\b" + re.escape(var) + r"\.isEmpty\b|\b" + re.escape(var) + r"\.count\s*(>|==|!=)", back):
                 continue
+            if _filled_by_checked_kinds(text, code, i, var):
+                continue
             yield i + 1, f"종류 목록 {var}가 비었는지 확인하지 않고 선택 화면에 넘김. 비면 선택 화면을 만들다 예외로 종료"
+
+
+def _filled_by_checked_kinds(text, code, i, var):
+    """i줄 앞에서 `var list: [...] = []`로 만든 목록을 `if kinds.images { list += [...] }`처럼 조건마다 채웠고, 그 조건 중 하나는 반드시
+    참인지. 앞쪽의 `guard kinds.images || kinds.videos else`나, `guard let kinds = self.helper(...)`의 helper 본문이 같은 조건을
+    `guard … || … else { … return nil }`로 확인했으면 참이다 (ai-agent-ios #1078 Codex 리뷰, v2 ImagePicker.swift 80행)."""
+    v = re.escape(var)
+    start = next((k for k in range(i - 1, max(-1, i - 40), -1) if re.search(r"\bvar\s+" + v + r"\s*:\s*\[[^\]]+\]\s*=\s*\[\s*\]\s*$", code[k])), None)
+    if start is None:
+        return False
+    conds = []
+    for k in range(start + 1, i):
+        if not re.search(r"\b" + v + r"\b", code[k]):
+            continue
+        m = re.fullmatch(r"\s*if\s+([\w.]+)\s*\{\s*" + v + r"\s*(?:\+=\s*\[[^\]]+\]|\.append\([^()]*\))\s*\}\s*", code[k])
+        if not m:
+            return False
+        conds.append(m.group(1))
+    if not conds:
+        return False
+    def guarded(src, names):
+        pat = r"\|\|".join([r"\s*(\S+)\s*"] * len(names))
+        for g in re.finditer(r"\bguard\s+" + pat + r"\belse\b", src):
+            if sorted(g.groups()) == sorted(names):
+                return True
+        return False
+    # 확인은 목록을 만드는 함수 안에서만 찾는다. 앞 함수의 같은 guard는 이 목록을 지키지 않는다.
+    fs = next((k for k in range(start - 1, max(-1, start - 40), -1) if re.search(r"\bfunc\s+\w+", code[k])), max(0, start - 40))
+    back = "\n".join(code[fs:start])
+    if guarded(back, conds):
+        return True
+    recv = {c.rsplit(".", 1)[0] for c in conds if "." in c}
+    if len(recv) != 1 or len(conds) != sum("." in c for c in conds):
+        return False
+    r = recv.pop()
+    h = re.search(r"\bguard\s+let\s+" + re.escape(r) + r"\s*=\s*(?:self\.)?(\w+)\(", back)
+    if not h:
+        return False
+    f = re.search(r"\bfunc\s+" + re.escape(h.group(1)) + r"\s*\([^{]*\)\s*->\s*[^{]*\?\s*\{", text)
+    if not f:
+        return False
+    depth, j = 0, f.end() - 1
+    for j in range(f.end() - 1, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[j], 0)
+        if depth == 0:
+            break
+    body = text[f.end():j]
+    members = [c.rsplit(".", 1)[1] for c in conds]
+    for g in re.finditer(r"\bguard\s+([^\n]+?)\s*\belse\s*\{", body):
+        parts = [x.strip() for x in g.group(1).split("||")]
+        if len(parts) == len(members) and sorted(x.rsplit(".", 1)[-1] for x in parts) == sorted(members) \
+                and len({x.rsplit(".", 1)[0] for x in parts if "." in x}) == 1 \
+                and re.search(r"\breturn\s+nil\b", body[g.end():g.end() + 400].split("}")[0]):
+            return True
+    return False
 
 
 def _permission_without_plist_key(path, text, lines, code):

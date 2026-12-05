@@ -740,13 +740,13 @@ def _check_field_through_subscript(path, text, lines, code, root=None):
         t = max((n for n, k in enumerate(st) if k in ("task", "task_detached", "async")), default=-1)
         static = m.group(1) == "Self" or m.group(1)[:1].isupper()
         sl = st[t + 1 if t >= 0 and st[t] in ("task_detached", "async") else 0:]
-        if "type_main" in sl:
-            continue
         # actor가 지키는 것은 그 actor의 인스턴스 저장소뿐이다. 바꾸는 줄을 감싼 가장 안쪽 타입이 actor이고, static이 아닌 메서드에서
         # actor 본문의 저장 프로퍼티를 바꿀 때만 뺀다. static 메서드가 맨이름으로 쓴 `shared[key]`, 전역 컬렉션, 안쪽 class의
         # 저장소는 지켜 주지 않는다 (auth-ios #234, ai-agent-ios #1077, #1078 Damon 리뷰).
+        # `@MainActor`나 직접 만든 global actor를 붙인 타입도 같다. 인자로 받은 외부 `cache.items`는 그 actor가 지키지 않는다
+        # (chat-ios #1891 Damon 리뷰).
         types = [k for k in sl if k in ("type", "type_main", "type_actor")]
-        if not static and types and types[-1] == "type_actor" and _actor_instance_storage(text, code, i, m):
+        if not static and types and types[-1] in ("type_actor", "type_main") and _actor_instance_storage(text, code, i, m):
             continue
         base = m.group(1)
         # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다. 다만 이미 끝난 블록 안의 `var items`는
@@ -768,8 +768,16 @@ def _check_field_through_subscript(path, text, lines, code, root=None):
 
 
 def _actor_instance_storage(text, code, i, m):
-    """i줄의 `base<members>[key]?.field`가 감싼 actor의 인스턴스 저장 프로퍼티를 static이 아닌 메서드에서 바꾸는지."""
-    name = m.group(2).split(".")[1] if m.group(1) == "self" and m.group(2) else m.group(1)
+    """i줄의 `base<members>[key]?.field`가 감싼 actor의 인스턴스 저장 프로퍼티를 static이 아닌 메서드에서 바꾸는지.
+    `items[key]`와 `self.items[key]`처럼 저장 프로퍼티의 컬렉션을 바로 바꿀 때만 본다. `cache.items[key]`처럼 저장한 객체를 거친
+    컬렉션은 그 객체(주입받은 공유 Cache 같은)의 것이라 actor가 지키지 않는다 (auth-ios #234, uikit-ios #1535 Damon 리뷰)."""
+    members = m.group(2).split(".")[1:] if m.group(2) else []
+    if m.group(1) == "self" and len(members) == 1:
+        name = members[0]
+    elif m.group(1) != "self" and not members:
+        name = m.group(1)
+    else:
+        return False
     fs = _func_start(code, i)
     if fs is not None and re.search(r"\b(?:static|class)\s+func\b", code[fs]):
         return False
@@ -853,7 +861,9 @@ def _element_is_value(text, code, decl, base, members, root):
     if names:
         coll = names[-1]
         recv = base
+        via = names[:-1]
     else:
+        via = []
         src = re.search(r"\bvar\s+" + re.escape(base) + r"\s*(?::\s*(\[[^\]=]+\]))?\s*(?:=\s*(?:self\.)?([\w.]+)\s*$)?",
                         code[decl])
         if src and src.group(1):
@@ -870,6 +880,14 @@ def _element_is_value(text, code, decl, base, members, root):
     owner = _owner_type(code, decl)
     if recv:
         owner = _receiver_type(text, code, decl, owner, recv)
+        # `state.other.items`처럼 중간 이름이 있으면 그 이름의 타입을 차례로 따라가 마지막 객체의 타입에서 컬렉션을 찾는다.
+        for name in via:
+            owner = _member_type(text, root, owner, name) if owner else None
+        # 복사해 온 객체(`var next = source.items`의 source)의 타입을 모르면 다른 타입의 같은 이름 컬렉션으로 짐작하지 않고 지금처럼
+        # 경고한다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon, Codex 리뷰). 사본 자체를 바꾸는 `next.queues[key]`는
+        # 사본의 타입을 모르면 이전처럼 파일의 같은 이름 선언을 본다 (v2 StatsServiceReducer.swift의 reducer 사본).
+        if not owner and not names:
+            return False
     if owner:
         for t in [text] + _repo_texts(root):
             for body in _path_bodies(t, owner):
@@ -884,17 +902,32 @@ def _element_is_value(text, code, decl, base, members, root):
 
 
 def _receiver_type(text, code, i, owner, recv):
-    """i줄에서 쓴 `recv`의 타입 이름. 바꾸는 줄을 가진 타입의 프로퍼티 선언(`let recv: T`, `let recv = T(`)이나 i줄 앞의 매개변수,
-    지역 선언(`recv: T`)에서 읽고, 모르면 None."""
+    """i줄에서 쓴 `recv`의 타입 이름. i줄을 감싼 함수의 매개변수와 i줄 앞의 지역 선언(`recv: T`, `let recv = T(`)을 먼저 보고,
+    없으면 바꾸는 줄을 가진 타입의 프로퍼티 선언에서 읽는다. 모르면 None.
+    같은 이름의 매개변수나 지역 선언은 프로퍼티를 가리므로 프로퍼티보다 먼저 본다. 함수 밖의 다른 함수 매개변수는 보지 않는다
+    (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon, Codex 리뷰)."""
     decl = re.compile(r"\b(?:let|var)\s+" + re.escape(recv) + r"\s*(?::\s*([A-Z][\w.]*)|=\s*([A-Z][\w.]*)\s*\()")
+    param = re.compile(r"[(,]\s*(?:\w+\s+)?" + re.escape(recv) + r"\s*:\s*(?:inout\s+)?([A-Z][\w.]*)")
+    fs = _outer_func_start(code, i)
+    for k in range(i, -1 if fs is None else fs - 1, -1):
+        x = decl.search(code[k]) or param.search(code[k])
+        if x:
+            return next(g for g in x.groups() if g)
     for body in (_path_bodies(text, owner) if owner else []):
         x = decl.search(body)
         if x:
             return x.group(1) or x.group(2)
-    for k in range(i, -1, -1):
-        x = decl.search(code[k]) or re.search(r"[(,]\s*(?:\w+\s+)?" + re.escape(recv) + r"\s*:\s*([A-Z][\w.]*)", code[k])
-        if x:
-            return next(g for g in x.groups() if g)
+    return None
+
+
+def _member_type(text, root, owner, name):
+    """`owner` 타입 본문에서 선언한 프로퍼티 `name`의 타입 이름(`let name: T`, `let name = T(`), 모르면 None."""
+    decl = re.compile(r"\b(?:let|var)\s+" + re.escape(name) + r"\s*(?::\s*([A-Z][\w.]*)|=\s*([A-Z][\w.]*)\s*\()")
+    for t in [text] + _repo_texts(root):
+        for body in _path_bodies(t, owner):
+            x = decl.search(body)
+            if x:
+                return x.group(1) or x.group(2)
     return None
 
 
@@ -1232,6 +1265,12 @@ def _check_shared_collection(path, text, lines, code):
                 continue
             if re.search(r"\b(let|var)\s+" + n + r"\b", l):
                 continue
+            # 부르는 자리가 모두 잠금 안인 private 함수(`setLocked`)의 쓰기는 그 잠금이 지킨다. 함수 안에서 다른 큐나 Task로 넘긴
+            # 쓰기는 부르는 자리의 잠금이 지키지 않는다 (ai-agent-ios #1078 Codex 리뷰, v2 CacheManager.Template.swift 384행과 385행).
+            calls = _private_helper_calls(code, i)
+            if calls and not any(k in ("task", "task_detached", "async") for k in b.stack_at(i, m.start())) \
+                    and all(b.protected(k, c) for k, c in calls):
+                continue
             if i + 1 not in writes.setdefault(key, []):
                 writes[key].append(i + 1)
                 cols[(key, i + 1)] = m.start()
@@ -1243,8 +1282,23 @@ def _check_shared_collection(path, text, lines, code):
         decl = {i + 1, i} if i > 0 else {i + 1}
         full = f"{key[0]}.{key[1]}" if key[0] else key[1]
         for w in ws:
+            # private 함수 안의 쓰기면 그 함수를 부르는 줄과 윗줄도 넘긴다. 부르는 자리의 잠금만 지운 PR도 쓰는 줄의 경고를 낸다.
+            via = {n for k, _ in (_private_helper_calls(code, w - 1) or []) for n in (k, k + 1)}
             yield w, f"공유 객체의 컬렉션 {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", \
-                decl | _type_heads(types, i) | _type_heads(types, w - 1) | b.queue_lines(w - 1, cols[(key, w)]), full
+                decl | via | _type_heads(types, i) | _type_heads(types, w - 1) | b.queue_lines(w - 1, cols[(key, w)]), full
+
+
+def _private_helper_calls(code, i):
+    """i줄을 감싼 함수가 private이나 fileprivate 함수면 그 이름을 쓴 다른 자리들 [(줄, 열)], 아니면 None. 같은 파일에서만 부를 수
+    있으므로 이 파일의 자리가 전부다."""
+    fs = _func_start(code, i)
+    if fs is None:
+        return None
+    m = re.search(r"\b(?:private|fileprivate)\s+(?:(?:static|final|override|mutating)\s+)*func\s+(\w+)", code[fs])
+    if not m:
+        return None
+    rx = re.compile(r"(?<![\w$])" + re.escape(m.group(1)) + r"\b")
+    return [(k, x.start()) for k, l in enumerate(code) for x in rx.finditer(l) if not (k == fs and x.start() == m.start(1))]
 
 
 # SHARED-04: 여러 스레드가 쓰는 큐, 세션, 잠금, 중복 제거기를 lazy var로 만듦 (처음 접근이 겹치면 둘이 생김)
