@@ -729,8 +729,14 @@ def _check_field_through_subscript(path, text, lines, code, root=None):
         st = b.stack_at(i, m.start(1))
         t = max((n for n, k in enumerate(st) if k in ("task", "task_detached", "async")), default=-1)
         static = m.group(1) == "Self" or m.group(1)[:1].isupper()
-        if any(k in (("type_main",) if static else ("type_main", "type_actor"))
-               for k in st[t + 1 if t >= 0 and st[t] in ("task_detached", "async") else 0:]):
+        sl = st[t + 1 if t >= 0 and st[t] in ("task_detached", "async") else 0:]
+        if "type_main" in sl:
+            continue
+        # actor가 지키는 것은 그 actor의 인스턴스 저장소뿐이다. 바꾸는 줄을 감싼 가장 안쪽 타입이 actor이고, static이 아닌 메서드에서
+        # actor 본문의 저장 프로퍼티를 바꿀 때만 뺀다. static 메서드가 맨이름으로 쓴 `shared[key]`, 전역 컬렉션, 안쪽 class의
+        # 저장소는 지켜 주지 않는다 (auth-ios #234, ai-agent-ios #1077, #1078 Damon 리뷰).
+        types = [k for k in sl if k in ("type", "type_main", "type_actor")]
+        if not static and types and types[-1] == "type_actor" and _actor_instance_storage(text, code, i, m):
             continue
         base = m.group(1)
         # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다. 다만 이미 끝난 블록 안의 `var items`는
@@ -749,6 +755,19 @@ def _check_field_through_subscript(path, text, lines, code, root=None):
         if decl is not None and _element_is_value(text, code, decl, base, m.group(2), root):
             continue
         yield i + 1, "컬렉션에서 꺼낸 캐시 객체의 필드를 잠금 없이 바꿉니다"
+
+
+def _actor_instance_storage(text, code, i, m):
+    """i줄의 `base<members>[key]?.field`가 감싼 actor의 인스턴스 저장 프로퍼티를 static이 아닌 메서드에서 바꾸는지."""
+    name = m.group(2).split(".")[1] if m.group(1) == "self" and m.group(2) else m.group(1)
+    fs = _func_start(code, i)
+    if fs is not None and re.search(r"\b(?:static|class)\s+func\b", code[fs]):
+        return False
+    owner = _owner_type(code, i)
+    if not owner:
+        return False
+    decl = re.compile(r"(?m)^(?![^\n]*\b(?:static|class)\s)[^\n]*\b(?:var|let)\s+" + re.escape(name) + r"\b")
+    return any(decl.search(body) for body in _type_bodies(text, owner))
 
 
 def _local_var_in_scope(code, name, i):

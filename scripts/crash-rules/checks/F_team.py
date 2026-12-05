@@ -205,10 +205,15 @@ def _receiving_clause(code, a, c, val, at=None, full=False):
     scopes = _scopes_at(joined, pos) if at is not None else []
     vt = None
 
+    # catch에서 보이는 typealias는 do 자리에서 보이는 것과 같다. do 안에서 선언한 typealias는 catch에서 보이지 않는다
+    # (ai-agent-ios #1077 Codex, Damon 리뷰, #1078, auth-ios #234 Damon 리뷰).
+    cpos = sum(len(x) + 1 for x in code[:a]) + c
+    cscopes = _scopes_at(joined, cpos)
+
     def real(name):
         # catch 쪽 이름도 throw 쪽과 같이 푼다. `catch Alias.a`는 `typealias Alias = Failure`의 `Failure.a`다
         # (uikit-ios #1535 Damon 리뷰). 감싼 타입을 모르는 `Self`는 그대로 둔다.
-        out = _real_type(joined, name, scopes[0] if scopes else "", pos)
+        out = _real_type(joined, name, cscopes[0] if cscopes else "", cpos)
         return name if out.startswith(".") or not out else out
     if v:
         owner, member = v.group(1).rsplit(".", 1)

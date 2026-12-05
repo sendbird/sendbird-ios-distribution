@@ -304,7 +304,7 @@ def _enum_cases(code, name):
 
 def _visible_aliases(joined, pos):
     """pos에서 보이는 typealias의 {이름: 대상}. pos가 None이면 파일의 typealias를 모두 낸다."""
-    out = {}
+    out, heads = {}, None
     for al in re.finditer(r"\btypealias\s+(\w+)\s*=\s*([\w.]+)", joined):
         o, d = None, 0
         for q in range(al.start() - 1, -1, -1):
@@ -314,11 +314,13 @@ def _visible_aliases(joined, pos):
                 break
         size = len(joined) + 1
         if o is not None and pos is not None:
-            blocks = [o]
-            head = re.search(r"\b(?:enum|struct|class|actor|extension)\s+([\w.]+)[^{;}]*$", joined[joined.rfind("\n", 0, o) + 1:o])
-            if head:
-                blocks += [x.end() - 1 for x in re.finditer(r"\b(?:enum|struct|class|actor|extension)\s+(?:[\w.]+\.)?"
-                                                            + re.escape(head.group(1).split(".")[-1]) + r"\b[^{;]*\{", joined)]
+            # 타입 본문의 typealias는 같은 전체 경로의 선언과 extension 본문에서 보인다. `enum A { struct U { … } }`의 typealias는
+            # `extension B.U`에서 보이지 않고, 머리의 `{`를 다음 줄에 둔 `struct U`의 typealias도 `extension U`에서 보인다
+            # (auth-ios #234, ai-agent-ios #1077 Damon 리뷰).
+            if heads is None:
+                heads = _type_heads(joined)
+            own = next((h for h in heads if h[1] - 1 == o), None)
+            blocks = [o] if own is None else [h[1] - 1 for h in heads if h[4] == own[4]]
             spans = []
             for b in blocks:
                 e, d = b, 0
@@ -337,7 +339,23 @@ def _visible_aliases(joined, pos):
     return {k: v[0] for k, v in out.items()}
 
 
-def _is_value_of(code, thrown, name, pos=None):
+def _type_heads(joined):
+    """joined의 타입 선언과 extension마다 (시작, 본문 시작, 끝, 종류, 전체 경로). extension의 경로는 적은 이름 그대로다."""
+    heads = []
+    for x in _TYPE_HEAD.finditer(joined):
+        depth, p = 1, x.end()
+        while p < len(joined) and depth:
+            depth += joined[p] == "{"
+            depth -= joined[p] == "}"
+            p += 1
+        heads.append([x.start(), x.end(), p, x.group(1), x.group(2)])
+    for h in heads:
+        if h[3] != "extension":
+            h[4] = ".".join([o[4] for o in heads if o[1] <= h[0] and h[2] <= o[2] and o[3] != "extension"] + [h[4]])
+    return [tuple(h) for h in heads]
+
+
+def _is_value_of(code, thrown, name, pos=None, tpos=None):
     """thrown이 name 타입의 값인지. `name(…)`으로 만들었거나 같은 파일의 `enum name`에 선언한 case(`name.a`, `name.a(…)`)일 때만
     그렇다고 본다. `name.Nested()`는 안쪽의 다른 타입이고 `name.wrapped`는 다른 오류를 담은 static 멤버일 수 있다
     (chat-ios #1891, auth-ios #234 Damon 리뷰)."""
@@ -346,9 +364,12 @@ def _is_value_of(code, thrown, name, pos=None):
     # typealias는 쓴 자리(pos)에서 보이는 것만 쓴다. 다른 타입 안의 `typealias Other = Failure`는 맨 위의 `catch is Other`를 바꾸지
     # 않는다. 타입 본문에 둔 typealias는 그 타입의 extension에서도 보이고, 둘 이상 보이면 가장 안쪽 것을 쓴다
     # (ai-agent-ios #1077, desk-ios #107 Damon 리뷰).
+    # 던진 값의 typealias는 throw 자리에서, catch의 타입은 catch 자리에서 푼다. do 안의 `typealias Alias = Failure`로 던진
+    # `Alias.a`는 do 밖의 `catch is Failure`가 받는다 (ai-agent-ios #1078 Damon 리뷰).
     for al, target in _visible_aliases("\n".join(code), pos).items():
         if name == al:
             name = target
+    for al, target in _visible_aliases("\n".join(code), pos if tpos is None else tpos).items():
         if re.match(re.escape(al) + r"\b", thrown):
             thrown = target + thrown[len(al):]
     if re.fullmatch(re.escape(name) + r"\s*\(.*\)", thrown, re.S):
@@ -606,7 +627,7 @@ def _extension_blocks(joined, name, kinds="extension"):
         yield joined[x.end():p]
 
 
-def _catches_all(code, o, thrown=None):
+def _catches_all(code, o, thrown=None, tpos=None):
     """o의 `{`로 여는 do 블록 뒤에 모든 오류를 받는 catch(`catch {`, `catch let error {`, `catch _ {`)가 있는지.
     thrown이 `E.a`처럼 던지는 값이면 그 값을 받는 catch(`catch E.a`, `catch E.a, E.b`, `catch is E`)도 받는 것으로 본다
     (desk-ios #107 Damon 리뷰)."""
@@ -629,7 +650,7 @@ def _catches_all(code, o, thrown=None):
         if thrown and "where" not in re.findall(r"\w+", pattern):
             for p in (x.strip() for x in pattern.split(",")):
                 t = re.fullmatch(r"is\s+([\w.]+)", p)
-                if p == thrown or (t and _is_value_of(code, thrown, t.group(1), sum(len(x) + 1 for x in code[:line]) + off)):
+                if p == thrown or (t and _is_value_of(code, thrown, t.group(1), sum(len(x) + 1 for x in code[:line]) + off, tpos)):
                     return True
         c = _close_of(code, br[0], br[1], len(code) - 1)
     return False
@@ -653,7 +674,7 @@ def _exits_scope(code, j, k, scope, kw="return", label=None):
         # (auth-ios #234, uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
         thrown = re.match(r"throw\s+([\w.]+(?:\([^()]*\))?)\s*(?:[;}]|$)", code[j][k:]) if kw == "throw" else None
         if kw in ("throw", "try") and re.search(r"(?:^|[\s}])do\s*$", head) and \
-                _catches_all(code, o, thrown.group(1) if thrown else None):
+                _catches_all(code, o, thrown.group(1) if thrown else None, sum(len(x) + 1 for x in code[:j]) + k):
             return False
         if kw in ("break", "continue") and label:
             # `break outer`와 `continue outer`는 이름표를 붙인 문장까지만 끝낸다. 이름표는 윗줄에 따로 있어도 된다
