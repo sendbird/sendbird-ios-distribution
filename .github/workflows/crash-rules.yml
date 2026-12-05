@@ -12,8 +12,9 @@ on:
 
 jobs:
   crash-rules:
-    # 사내 정책: GitHub-hosted ubuntu 대신 common runner(ARC)를 쓴다.
-    runs-on: [linux, common, amd64, medium]
+    # 사내 정책: GitHub-hosted ubuntu 대신 common runner(ARC)를 쓴다. 공개 repo(sendbird-ios-distribution)에서는 common runner
+    # job이 대기열에서 빠지지 않아 검사가 한 번도 돌지 않으므로, 공개 repo만 GitHub-hosted ubuntu에서 돌린다.
+    runs-on: ${{ fromJSON(github.event.repository.private && '["linux", "common", "amd64", "medium"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
         with:

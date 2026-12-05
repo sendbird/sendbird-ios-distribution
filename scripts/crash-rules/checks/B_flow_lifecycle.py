@@ -1244,6 +1244,39 @@ def _check_sync_image_cache_get(path, text, lines, code):
 
 
 # 연결 상태 큐를 sync 로 기다림 (메인에서 부르면 같은 큐의 캐시 초기화가 끝날 때까지 멈춤)
+# 콜백을 메인이 아닌 큐에서 부른다고 확인한 이미지 downloader의 호출. uikit의 `SBUImageDownloader`, v1의 `SBAImageDownloader`,
+# v2의 `ImageDownloader`는 `downloadImage(from:)`와 `downloadFile(from:)`의 콜백을 `DispatchQueue.global(qos: .userInitiated)`나
+# URLSession의 작업 큐에서 부른다. 같은 이름의 메서드라도 다른 downloader는 콜백 큐를 모르므로 빼지 않는다
+# (ai-agent-ios #1078, ios-toolbox #26 Kai 리뷰).
+_IMAGE_DL_CALL = re.compile(r"\b(?:sbu|sba)_imageDownloader\s*\.\s*download(?:Image|File)\(\s*from:[^{}]*(?:\)\s*|\w+:\s*)$")
+
+
+def _in_image_download_callback(code, j, c):
+    """code[j][c]가 이미지 downloader 콜백의 본문 안인지. 안쪽 블록부터 바깥으로 올라가며, 제어문 블록(if, guard의 else, do 등)은
+    지나가고 처음 만난 클로저나 함수가 그 콜백일 때만 참이다. 콜백 안에서 다시 연 클로저(`DispatchQueue.main.async { … }`)는
+    어느 큐에서 도는지 모르므로 콜백 안으로 보지 않는다. 위아래 몇 줄이 아니라 블록으로 판정해야, 콜백이 끝난 뒤나 근처의 다른
+    함수에서 만드는 썸네일을 놓치지 않는다 (chat-ios #1891, uikit-ios #1535, ai-agent-ios #1077, desk-ios #107 Kai 리뷰)."""
+    while True:
+        o = _open_before(code, j, c, 0)
+        if o is None:
+            return False
+        oj, ok = o
+        if _IMAGE_DL_CALL.search(_brace_head(code, oj, ok)):
+            return True
+        if _is_closure_brace(code, oj, ok):
+            return False
+        j, c = oj, ok
+
+
+# copyCGImage로 영상 프레임을 동기로 뽑는 곳. 이미지 downloader 콜백 본문 안은 메인이 아니라 뺀다.
+def _check_sync_thumbnail(path, text, lines, code):
+    for j, line in enumerate(code):
+        for m in re.finditer(r"\.copyCGImage\(at:", line):
+            if not _in_image_download_callback(code, j, m.start()):
+                yield j + 1, "영상 프레임을 동기로 뽑음. 메인 스레드에서 불리면 화면이 멈추고 오래 겹치면 watchdog이 앱을 종료"
+                break
+
+
 def _check_connection_queue_sync(path, text, lines, code):
     for j, l in enumerate(code):
         if re.search(r"\b(?:self\.)?(?:userConnectionQueue|queue)\.sync\s*(\(|\{)", l):
@@ -1391,11 +1424,10 @@ RULES = [
     # UIImage?를 바로 돌려주는 함수가 디스크 읽기와 디코드를 함께 하는 곳
     {"id": "LOCK-04B", "type": "lock", "level": "warning",
      "title": "UIImage를 바로 돌려주는 캐시 조회가 디스크 읽기와 디코드를 동기로 함", "check": _check_sync_image_cache_get},
-    # copyCGImage로 영상 썸네일을 동기 생성하는 곳. 이미지 downloader의 `downloadImage(from:)`와 `downloadFile(from:)` 콜백 안은 뺀다.
-    # 두 콜백 모두 `DispatchQueue.global(qos: .userInitiated)`에서 돈다 (ai-agent-ios #1078 Codex 리뷰, uikit, v1, v2의 영상 썸네일).
+    # copyCGImage로 영상 썸네일을 동기 생성하는 곳. 이미지 downloader의 `downloadImage(from:)`와 `downloadFile(from:)` 콜백 본문 안은 뺀다
+    # (ai-agent-ios #1078 Codex 리뷰, uikit, v1, v2의 영상 썸네일). 판정은 _in_image_download_callback.
     {"id": "LOCK-04C", "type": "lock", "level": "warning",
-     "title": "영상 썸네일을 copyCGImage로 동기 생성", "regex": r"\.copyCGImage\(at:",
-     "unless": r"download(?:Image|File)\(from:", "context": 14},
+     "title": "영상 썸네일을 copyCGImage로 동기 생성", "check": _check_sync_thumbnail},
     # Thread.callStackSymbols 사용
     {"id": "LOCK-05A", "type": "lock", "level": "error",
      "title": "Thread.callStackSymbols 사용. 호출 스레드에서 수백 ms 동안 심볼을 해석",
