@@ -45,6 +45,10 @@ class Blocks:
         # 따른다 (chat-ios #1891, uikit-ios #1535 Damon 리뷰).
         joined = "\n".join(code)
         self.joined = joined
+        # 같은 파일에 선언한 actor의 extension도 그 actor의 본문이다. extension의 메서드도 actor에 격리된다
+        # (ai-agent-ios #1078 Codex 리뷰, v2 StatsService.swift).
+        others = set(re.findall(r"\b(?:class|struct|enum)\s+(\w+)", joined))
+        self.actor_names = set(re.findall(r"\bactor\s+(\w+)", joined)) - others
         self.offsets = [0]
         for line in code:
             self.offsets.append(self.offsets[-1] + len(line) + 1)
@@ -120,6 +124,9 @@ class Blocks:
                     kind = self._kind(head, stack, prev if head is not prev else "",
                                       self._concurrent_at(i, c, qual.group(1) if qual else None), self.queue_names - hidden,
                                       hidden)
+                    ext = re.search(r"\bextension\s+([\w.]+)", head) if kind == "type" else None
+                    if ext and ext.group(1).split(".")[-1] in self.actor_names:
+                        kind = "type_actor"
                     stack.append(kind)
                     ev.append((c, "push", kind))
                     heads.append((head, i, c))
@@ -746,7 +753,7 @@ def _check_field_through_subscript(path, text, lines, code, root=None):
         # 바꾸는 줄의 items가 아니다 (ai-agent-ios #1078 Codex 리뷰).
         # 30줄 창도 바꾸는 줄을 감싼 함수 안의 선언만 본다. 함수 밖의 저장 프로퍼티 `var items`는 가까워도 지역 사본이 아니다
         # (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon 리뷰).
-        fs = _func_start(code, i)
+        fs = _outer_func_start(code, i)
         if any(re.search(r"\bvar\s+" + re.escape(base) + r"\b", code[k]) and _var_alive(code, k, base, i)
                for k in range(max(0 if fs is None else fs, i - 30), i)):
             continue
@@ -770,13 +777,13 @@ def _actor_instance_storage(text, code, i, m):
     if not owner:
         return False
     decl = re.compile(r"(?m)^(?![^\n]*\b(?:static|class)\s)[^\n]*\b(?:var|let)\s+" + re.escape(name) + r"\b")
-    return any(decl.search(body) for body in _type_bodies(text, owner))
+    return any(decl.search(body) for body in _path_bodies(text, owner))
 
 
 def _local_var_in_scope(code, name, i):
     """i줄을 감싼 함수 안, i줄 앞에서 `var name`을 선언했고 그 이름이 i줄에서도 유효하면 선언한 줄 번호, 아니면 None.
     함수 머리는 여러 줄이어도 본문의 `{`까지 읽는다. `if var name = …`, `while var`, `for var`의 이름은 그 본문 안에서만 유효하다."""
-    start = _func_start(code, i)
+    start = _outer_func_start(code, i)
     if start is None:
         return None
     # 이미 끝난 안쪽 선언(`do { var next = 1 }`)은 건너뛰고 바깥 선언을 찾는다 (uikit-ios #1535, auth-ios #234 Damon 리뷰).
@@ -786,16 +793,38 @@ def _local_var_in_scope(code, name, i):
     return None
 
 
+def _outer_func_start(code, i):
+    """i줄을 감싼 함수 중 가장 바깥 함수의 머리 줄 번호, 없으면 None. 지역 함수(`func apply()`) 안에서 바깥 함수의 지역 사본을
+    바꾸는 줄도 그 사본의 범위 안이다 (uikit-ios #1535, sendbird-ios-distribution #151 Damon 리뷰)."""
+    s = _func_start(code, i)
+    while s is not None:
+        t = _func_start(code, s)
+        if t is None:
+            break
+        s = t
+    return s
+
+
 def _func_start(code, i):
     """i줄을 감싼 함수(func, init, deinit)의 머리 줄 번호, 없으면 None. 머리가 여러 줄이어도 본문의 `{`까지 읽는다.
     `DateFormatter.init()` 같은 생성자 호출은 함수 머리가 아니다 (ai-agent-ios #1077 Damon 리뷰)."""
     for k in range(i - 1, max(-1, i - 400), -1):
         if re.search(r"(?<![.\w])(?:func|init|deinit)\b", code[k]):
             b = next((x for x in range(k, min(i, k + 12)) if "{" in code[x]), None)
-            if b is not None and sum(code[x][code[x].index("{") if x == b else 0:].count("{") -
-                                     code[x][code[x].index("{") if x == b else 0:].count("}") for x in range(b, i)) > 0:
+            if b is not None and _stays_open(code, b, i):
                 return k
     return None
+
+
+def _stays_open(code, b, i):
+    """b줄의 첫 `{`가 i줄 앞까지 닫히지 않는지. 합계만 세면 닫힌 함수 뒤에 열린 `class Inner {`를 그 함수의 본문으로 읽는다."""
+    depth = 0
+    for x in range(b, i):
+        for ch in code[x][code[x].index("{") if x == b else 0:]:
+            depth += {"{": 1, "}": -1}.get(ch, 0)
+            if depth == 0:
+                return False
+    return depth > 0
 
 
 def _var_alive(code, k, name, i):
@@ -843,7 +872,7 @@ def _element_is_value(text, code, decl, base, members, root):
         owner = _receiver_type(text, code, decl, owner, recv)
     if owner:
         for t in [text] + _repo_texts(root):
-            for body in _type_bodies(t, owner):
+            for body in _path_bodies(t, owner):
                 x = pat.search(body)
                 if x:
                     return _is_value_name(text, root, _element_of(x.group(1)))
@@ -858,7 +887,7 @@ def _receiver_type(text, code, i, owner, recv):
     """i줄에서 쓴 `recv`의 타입 이름. 바꾸는 줄을 가진 타입의 프로퍼티 선언(`let recv: T`, `let recv = T(`)이나 i줄 앞의 매개변수,
     지역 선언(`recv: T`)에서 읽고, 모르면 None."""
     decl = re.compile(r"\b(?:let|var)\s+" + re.escape(recv) + r"\s*(?::\s*([A-Z][\w.]*)|=\s*([A-Z][\w.]*)\s*\()")
-    for body in (_type_bodies(text, owner) if owner else []):
+    for body in (_path_bodies(text, owner) if owner else []):
         x = decl.search(body)
         if x:
             return x.group(1) or x.group(2)
@@ -870,17 +899,33 @@ def _receiver_type(text, code, i, owner, recv):
 
 
 def _owner_type(code, i):
-    """i줄을 감싼 가장 안쪽 타입 선언(class, struct, actor, enum, extension)의 이름, 없으면 None."""
-    depth = 0
+    """i줄을 감싼 가장 안쪽 타입 선언(class, struct, actor, enum, extension)의 전체 경로(`B.Store`), 없으면 None.
+    `A.Store`와 `B.Store`처럼 바깥 타입만 다른 같은 이름의 타입을 섞지 않으려고 바깥 타입 이름까지 붙인다
+    (chat-ios #1891, ai-agent-ios #1078 Damon 리뷰). extension은 적은 이름이 전체 경로다."""
+    depth, names = 0, []
     for k in range(i, -1, -1):
         line = code[k] if k < i else ""
         depth += line.count("}") - line.count("{")
-        m = re.search(r"\b(?:class|struct|actor|enum|extension)\s+([\w.]+)[^{;]*\{", code[k]) if k < i else None
+        m = re.search(r"\b(class|struct|actor|enum|extension)\s+([\w.]+)[^{;]*\{", code[k]) if k < i else None
         if m and depth < 0:
-            return m.group(1)
+            names.insert(0, m.group(2))
+            if m.group(1) == "extension":
+                break
         if depth < 0:
             depth = 0
-    return None
+    return ".".join(names) or None
+
+
+def _path_bodies(src, path):
+    """src에서 전체 경로 `path`(`A.Box`) 타입의 본문들. 바깥 타입 본문 안에서 차례로 찾고, `extension A.Box`도 포함한다.
+    이름이 하나면 `_type_bodies`와 같다."""
+    parts = path.split(".")
+    if len(parts) == 1:
+        return _type_bodies(src, path)
+    bodies = _type_bodies(src, parts[0])
+    for p in parts[1:]:
+        bodies = [b for body in bodies for b in _type_bodies(body, p)]
+    return _type_bodies(src, path) + bodies
 
 
 def _type_bodies(src, name):
@@ -909,10 +954,12 @@ def _is_value_name(text, root, typ):
     short = t.split(".")[-1]
     # `A.Entry`처럼 경로가 있으면 A의 본문 안에서 선언한 Entry를 먼저 본다. 같은 파일에 class `B.Entry`가 있어도 A.Entry가
     # struct이면 값 타입이다 (uikit-ios #1535, ai-agent-ios #1077 Damon 리뷰).
+    # 세 단계 이상(`A.Box.Entry`)이면 바깥 경로 전체(`A.Box`)로 찾는다. 마지막 바깥 이름(`Box`)만 쓰면 `B.Box`의 본문을 먼저
+    # 볼 수 있다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078, desk-ios #107 Damon 리뷰).
     if "." in t:
-        outer = t.rsplit(".", 1)[0].split(".")[-1]
+        outer = t.rsplit(".", 1)[0]
         for src in [text] + _repo_texts(root):
-            for body in _type_bodies(src, outer):
+            for body in _path_bodies(src, outer):
                 if re.search(r"\b(?:class|actor)\s+" + re.escape(short) + r"\b", body):
                     return False
                 if re.search(r"\b(?:struct|enum)\s+" + re.escape(short) + r"\b", body):

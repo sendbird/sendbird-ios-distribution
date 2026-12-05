@@ -349,9 +349,13 @@ def _type_heads(joined):
             depth -= joined[p] == "}"
             p += 1
         heads.append([x.start(), x.end(), p, x.group(1), x.group(2)])
+    # 전체 경로는 적은 이름들로 만든다. 이미 전체 경로로 바꾼 바깥 타입을 이어 붙이면 세 단계부터 `A.A.B.C`가 된다
+    # (ai-agent-ios #1077 Codex 리뷰).
+    short = [h[4] for h in heads]
     for h in heads:
         if h[3] != "extension":
-            h[4] = ".".join([o[4] for o in heads if o[1] <= h[0] and h[2] <= o[2] and o[3] != "extension"] + [h[4]])
+            h[4] = ".".join([short[n] for n, o in enumerate(heads) if o[1] <= h[0] and h[2] <= o[2] and o[3] != "extension"]
+                            + [h[4]])
     return [tuple(h) for h in heads]
 
 

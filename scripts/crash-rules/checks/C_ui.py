@@ -324,7 +324,7 @@ def _check_partial_reload(path, text, lines, code):
         # 끝나는 이름도 파일 관리자다 (auth-ios #234 Damon 리뷰).
         m = next((x for x in re.finditer(r"((?:[\w.]|\(\))*)\.(reloadRows|reloadItems|insertRows|deleteRows|insertItems|deleteItems|moveRow|moveItem)\s*\(\s*at\s*:", l)
                   if not (x.group(2) == "moveItem"
-                          and re.search(r"(?:^|\.)(?:FileManager\.default|FileManager\(\)|fileManager|\w+FileManager|diskCache)$", x.group(1)))), None)
+                          and re.search(r"(?:^|\.)(?:FileManager\.default|FileManager\(\)|fileManager|\w+FileManager|diskCache|\w+DiskCache)$", x.group(1)))), None)
         if not m:
             continue
         start = _func_start(code, i)
