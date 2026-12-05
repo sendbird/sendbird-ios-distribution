@@ -27,6 +27,10 @@ VALUE_TYPES = {"Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt1
                "NSRange", "CGRect", "CGSize", "CGPoint", "Date"}
 
 
+# 타입 본문 블록의 종류. type_actor_ext(같은 파일 actor의 extension)와 type_global(직접 만든 global actor 타입)은 자기 저장소에만
+# 격리로 친다.
+TYPE_KINDS = ("type", "type_main", "type_actor", "type_actor_ext", "type_global")
+
 class Blocks:
     """줄마다 열린 블록 종류를 추적한다. code는 주석과 문자열을 지운 줄 목록."""
 
@@ -47,8 +51,14 @@ class Blocks:
         self.joined = joined
         # 같은 파일에 선언한 actor의 extension도 그 actor의 본문이다. extension의 메서드도 actor에 격리된다
         # (ai-agent-ios #1078 Codex 리뷰, v2 StatsService.swift).
-        others = set(re.findall(r"\b(?:class|struct|enum)\s+(\w+)", joined))
-        self.actor_names = set(re.findall(r"\bactor\s+(\w+)", joined)) - others
+        # actor와 다른 타입은 바깥 타입까지 붙인 전체 경로로 구분한다. `A.Store`가 actor여도 `extension B.Store`는 격리가 아니고,
+        # `Other.Stats` struct가 있어도 `extension Stats`는 actor Stats의 본문이다 (uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
+        decls = {"actor": set(), "other": set()}
+        for k, line in enumerate(code):
+            for m in re.finditer(r"\b(class|struct|enum|actor)\s+(?!func\b|var\b|let\b|subscript\b)(\w+)", line):
+                outer = _owner_type(code, k)
+                decls["actor" if m.group(1) == "actor" else "other"].add(f"{outer}.{m.group(2)}" if outer else m.group(2))
+        self.actor_names = decls["actor"] - decls["other"]
         self.offsets = [0]
         for line in code:
             self.offsets.append(self.offsets[-1] + len(line) + 1)
@@ -125,8 +135,10 @@ class Blocks:
                                       self._concurrent_at(i, c, qual.group(1) if qual else None), self.queue_names - hidden,
                                       hidden)
                     ext = re.search(r"\bextension\s+([\w.]+)", head) if kind == "type" else None
-                    if ext and ext.group(1).split(".")[-1] in self.actor_names:
-                        kind = "type_actor"
+                    # actor의 extension은 그 actor의 자기 저장소에만 격리로 친다. extension 안의 전역 컨테이너, 콜백의 지역 변수, 다른
+                    # 객체는 앞 검사기처럼 본다 (desk-ios #107 Damon 리뷰).
+                    if ext and ext.group(1) in self.actor_names:
+                        kind = "type_actor_ext"
                     stack.append(kind)
                     ev.append((c, "push", kind))
                     heads.append((head, i, c))
@@ -368,7 +380,10 @@ class Blocks:
             # `@globalActor`는 global actor를 선언하는 표시라 격리가 아니다 (ai-agent-ios #1078 Codex 리뷰).
             ga = r"@(?:MainActor|(?!globalActor\b)\w+Actor)\b"
             if re.search(ga, head) or re.match(r"\s*" + ga + r"\s*$", prev):
-                return "type_main"
+                # 직접 만든 global actor는 그 타입의 자기 저장소에만 격리로 친다. 전역 컨테이너나 다른 타입의 static var는 그
+                # actor가 지키지 않는다 (desk-ios #107 Damon 리뷰).
+                main = re.search(r"@MainActor\b", head) or re.match(r"\s*@MainActor\s*$", prev)
+                return "type_main" if main else "type_global"
             if re.search(r"\bactor\b", head):
                 return "type_actor"
             return "type"
@@ -393,9 +408,11 @@ class Blocks:
                 st.pop()
         return st
 
-    def protected(self, i, col=None, static=False):
+    def protected(self, i, col=None, static=False, own=False):
         """i줄 col열이 잠금, 직렬 큐, actor 안이라 보호되는지. static이면 static 저장소라 actor 타입은 보호가 아니다.
-        actor의 격리는 인스턴스 저장소만 지킨다 (ai-agent-ios #1078 Codex 리뷰). `@MainActor` 타입은 global actor라 보호다."""
+        actor의 격리는 인스턴스 저장소만 지킨다 (ai-agent-ios #1078 Codex 리뷰). `@MainActor` 타입은 global actor라 보호다.
+        own이면 쓰는 대상이 감싼 타입의 자기 저장 프로퍼티다. 같은 파일 actor의 extension과 직접 만든 global actor 타입은 이때만
+        보호로 친다 (desk-ios #107 Damon 리뷰)."""
         if col is None:
             col = len(self.code[i])
         st = self.stack_at(i, col)
@@ -407,7 +424,9 @@ class Blocks:
         actor_from = t + 1 if t >= 0 and st[t] in ("task_detached", "async") else 0
         # 함수에만 붙은 actor 표시는 보호로 치지 않는다. 그 함수가 고치는 필드를 actor 밖에서 읽을 수 있다(DeskTicket.update).
         return (any(k == "sync" for k in st[t + 1:])
-                or any(k in (("type_main",) if static else ("type_main", "type_actor")) for k in st[actor_from:]))
+                or any(k in (("type_main",) if static else ("type_main", "type_actor"))
+                       + ((("type_global",) if static else ("type_global", "type_actor_ext")) if own else ())
+                       for k in st[actor_from:]))
 
     def queue_lines(self, i, col):
         """i줄 col열을 감싼 블록의 머리가 부르는 큐(`queue.async {`, `lockQ.sync {`)의 선언 줄(1부터). 쓰는 줄은 그대로 두고 큐
@@ -436,7 +455,7 @@ class Blocks:
 
     def member_level(self, i):
         st = self.start[i]
-        return bool(st) and st[-1] in ("type", "type_main", "type_actor")
+        return bool(st) and st[-1] in TYPE_KINDS
 
 
 def _prev_attr(code, i):
@@ -709,7 +728,7 @@ def _check_update_unprotected(path, text, lines, code):
                 _, typ, prot, _ = sv[key]
                 if prot or is_value_type(typ):
                     continue
-                if b.protected(j, m.start(1)):
+                if b.protected(j, m.start(1), own=True):
                     continue
                 if re.search(r"\b(let|var|case)\s+$", code[j][:m.start(1)]):
                     continue
@@ -745,15 +764,21 @@ def _check_field_through_subscript(path, text, lines, code, root=None):
         # 저장소는 지켜 주지 않는다 (auth-ios #234, ai-agent-ios #1077, #1078 Damon 리뷰).
         # `@MainActor`나 직접 만든 global actor를 붙인 타입도 같다. 인자로 받은 외부 `cache.items`는 그 actor가 지키지 않는다
         # (chat-ios #1891 Damon 리뷰).
-        types = [k for k in sl if k in ("type", "type_main", "type_actor")]
-        if not static and types and types[-1] in ("type_actor", "type_main") and _actor_instance_storage(text, code, i, m):
+        types = [k for k in sl if k in TYPE_KINDS]
+        if not static and types and types[-1] != "type" and _actor_instance_storage(text, code, i, m, root):
+            continue
+        # `@MainActor`나 직접 만든 global actor를 붙인 타입은 static 저장소도 그 actor에 격리된다([SE-0316]). 자기 타입의 static
+        # 저장소를 `Self.items`, `Registry.items`, static 함수의 `items`로 바꾸는 줄은 뺀다. nonisolated 함수와
+        # `nonisolated(unsafe)` 선언은 격리 밖이다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1078 Damon 리뷰).
+        if types and types[-1] in ("type_main", "type_global") and _global_actor_static(text, code, i, m):
             continue
         base = m.group(1)
         # 함수 안 지역 var 사본(reducer의 next 같은 값 타입)은 다른 스레드와 나누지 않는다. 다만 이미 끝난 블록 안의 `var items`는
         # 바꾸는 줄의 items가 아니다 (ai-agent-ios #1078 Codex 리뷰).
         # 30줄 창도 바꾸는 줄을 감싼 함수 안의 선언만 본다. 함수 밖의 저장 프로퍼티 `var items`는 가까워도 지역 사본이 아니다
-        # (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon 리뷰).
-        fs = _outer_func_start(code, i)
+        # (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon 리뷰). 지역 함수에서 바꾸는 바깥 함수의 사본은 창으로 빼지 않고
+        # 아래에서 원소 타입으로 판단한다 (ai-agent-ios #1077 Codex 리뷰).
+        fs = _func_start(code, i)
         if any(re.search(r"\bvar\s+" + re.escape(base) + r"\b", code[k]) and _var_alive(code, k, base, i)
                for k in range(max(0 if fs is None else fs, i - 30), i)):
             continue
@@ -767,16 +792,20 @@ def _check_field_through_subscript(path, text, lines, code, root=None):
         yield i + 1, "컬렉션에서 꺼낸 캐시 객체의 필드를 잠금 없이 바꿉니다"
 
 
-def _actor_instance_storage(text, code, i, m):
+def _actor_instance_storage(text, code, i, m, root=None):
     """i줄의 `base<members>[key]?.field`가 감싼 actor의 인스턴스 저장 프로퍼티를 static이 아닌 메서드에서 바꾸는지.
     `items[key]`와 `self.items[key]`처럼 저장 프로퍼티의 컬렉션을 바로 바꿀 때만 본다. `cache.items[key]`처럼 저장한 객체를 거친
-    컬렉션은 그 객체(주입받은 공유 Cache 같은)의 것이라 actor가 지키지 않는다 (auth-ios #234, uikit-ios #1535 Damon 리뷰)."""
+    컬렉션은 그 객체(주입받은 공유 Cache 같은)의 것이라 actor가 지키지 않는다 (auth-ios #234, uikit-ios #1535 Damon 리뷰).
+    다만 저장 프로퍼티가 struct면(`state.items`, `self.state.items`) 그 값도 actor의 저장소라 뺀다
+    (sendbird-ios-distribution #151 Damon 리뷰)."""
     members = m.group(2).split(".")[1:] if m.group(2) else []
-    if m.group(1) == "self" and len(members) == 1:
-        name = members[0]
-    elif m.group(1) != "self" and not members:
-        name = m.group(1)
+    if m.group(1) == "self" and members:
+        name, rest = members[0], members[1:]
+    elif m.group(1) != "self":
+        name, rest = m.group(1), members
     else:
+        return False
+    if len(rest) > 1:
         return False
     fs = _func_start(code, i)
     if fs is not None and re.search(r"\b(?:static|class)\s+func\b", code[fs]):
@@ -785,7 +814,31 @@ def _actor_instance_storage(text, code, i, m):
     if not owner:
         return False
     decl = re.compile(r"(?m)^(?![^\n]*\b(?:static|class)\s)[^\n]*\b(?:var|let)\s+" + re.escape(name) + r"\b")
-    return any(decl.search(body) for body in _path_bodies(text, owner))
+    if not any(decl.search(body) for body in _path_bodies(text, owner)):
+        return False
+    if not rest:
+        return True
+    typ = _member_type(text, root, owner, name)
+    return bool(typ) and _is_value_name(text, root, typ, owner)
+
+
+def _global_actor_static(text, code, i, m):
+    """i줄의 `base<members>[key]?.field`가 감싼 global actor 타입의 자기 static 저장소를 격리된 함수에서 바꾸는지."""
+    members = m.group(2).split(".")[1:] if m.group(2) else []
+    fs = _func_start(code, i)
+    if fs is not None and re.search(r"\bnonisolated\b", code[fs]):
+        return False
+    owner = _owner_type(code, i)
+    if not owner:
+        return False
+    if m.group(1) in ("Self", owner.split(".")[-1]) and len(members) == 1:
+        name = members[0]
+    elif not members and fs is not None and re.search(r"\b(?:static|class)\s+func\b", code[fs]):
+        name = m.group(1)
+    else:
+        return False
+    decl = re.compile(r"(?m)^(?![^\n]*\bnonisolated\b)[^\n]*\bstatic\s+(?:\w+\s+)*(?:var|let)\s+" + re.escape(name) + r"\b")
+    return any(decl.search(_direct(body)) for body in _path_bodies(text, owner))
 
 
 def _local_var_in_scope(code, name, i):
@@ -795,10 +848,30 @@ def _local_var_in_scope(code, name, i):
     if start is None:
         return None
     # 이미 끝난 안쪽 선언(`do { var next = 1 }`)은 건너뛰고 바깥 선언을 찾는다 (uikit-ios #1535, auth-ios #234 Damon 리뷰).
+    # 그 사이에서 같은 이름을 다시 묶은 안쪽 함수의 매개변수(`func apply(next: [String: Ref])`), `let next`, `for next in`이 i줄에서
+    # 살아 있으면 바깥 사본이 아니다 (chat-ios #1891, desk-ios #107 Damon 리뷰).
+    n = re.escape(name)
     for k in range(i - 1, start - 1, -1):
-        if re.search(r"\bvar\s+" + re.escape(name) + r"\b", code[k]) and _var_alive(code, k, name, i):
+        if re.search(r"\bvar\s+" + n + r"\b", code[k]) and _var_alive(code, k, name, i):
             return k
+        if re.search(r"\blet\s+" + n + r"\b", code[k]) and _var_alive(code, k, name, i, "let"):
+            return None
+        f = re.search(r"\bfor\s+(?:case\s+)?(?:let\s+|var\s+)?\(?[\w\s,]*?\b" + n + r"\b[\w\s,]*\)?\s+in\b", code[k])
+        if f and _block_open(code, k, f.end(), i):
+            return None
+        h = re.search(r"(?<![.\w])func\b", code[k])
+        if h and k > start:
+            b = _body_brace(code, k, h.start(), i + 1)
+            head = " ".join(code[k:b[0] + 1]) if b else ""
+            if b and re.search(r"[(,]\s*(?:\w+\s+)?" + n + r"\s*:", head) and _stays_open(code, b[0], i, b[1]):
+                return None
     return None
+
+
+def _block_open(code, k, col, i):
+    """k줄 col열 뒤의 첫 `{`가 i줄 앞까지 닫히지 않는지."""
+    c = code[k].find("{", col)
+    return c >= 0 and _stays_open(code, k, i, c)
 
 
 def _outer_func_start(code, i):
@@ -807,38 +880,66 @@ def _outer_func_start(code, i):
     s = _func_start(code, i)
     while s is not None:
         t = _func_start(code, s)
-        if t is None:
+        # 함수 안에서 선언한 타입(`func make() { class Store { … } }`)의 메서드는 바깥 함수의 지역 변수를 쓰지 않는다. 그 타입의
+        # 저장 프로퍼티를 바깥 함수의 지역 사본으로 읽지 않도록 타입 경계에서 멈춘다 (uikit-ios #1535, ai-agent-ios #1078 Damon 리뷰).
+        if t is None or _type_between(code, t, s):
             break
         s = t
     return s
+
+
+def _type_between(code, t, s):
+    """t줄 함수 본문 안에서 선언한 타입이 s줄을 감싸는지."""
+    for x in range(t + 1, s):
+        m = re.search(r"\b(?:class|struct|enum|actor)\s+(?!func\b|var\b|let\b)\w+[^{;]*\{", code[x])
+        if m and _stays_open(code, x, s, m.end() - 1):
+            return True
+    return False
 
 
 def _func_start(code, i):
     """i줄을 감싼 함수(func, init, deinit)의 머리 줄 번호, 없으면 None. 머리가 여러 줄이어도 본문의 `{`까지 읽는다.
     `DateFormatter.init()` 같은 생성자 호출은 함수 머리가 아니다 (ai-agent-ios #1077 Damon 리뷰)."""
     for k in range(i - 1, max(-1, i - 400), -1):
-        if re.search(r"(?<![.\w])(?:func|init|deinit)\b", code[k]):
-            b = next((x for x in range(k, min(i, k + 12)) if "{" in code[x]), None)
-            if b is not None and _stays_open(code, b, i):
+        m = re.search(r"(?<![.\w])(?:func|init|deinit)\b", code[k])
+        if m:
+            b = _body_brace(code, k, m.start(), i)
+            if b is not None and _stays_open(code, b[0], i, b[1]):
                 return k
     return None
 
 
-def _stays_open(code, b, i):
-    """b줄의 첫 `{`가 i줄 앞까지 닫히지 않는지. 합계만 세면 닫힌 함수 뒤에 열린 `class Inner {`를 그 함수의 본문으로 읽는다."""
+def _body_brace(code, k, col, i):
+    """k줄 col열에서 시작한 함수 머리의 본문 `{` 자리 (줄, 열). 매개변수 괄호 안의 `{}`(기본값 클로저 `completion: () -> Void = {}`)는
+    본문이 아니다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon 리뷰). 12줄 안에 없으면 None."""
+    depth = 0
+    for x in range(k, min(i, k + 12)):
+        for c in range(col if x == k else 0, len(code[x])):
+            ch = code[x][c]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "{" and depth == 0:
+                return x, c
+    return None
+
+
+def _stays_open(code, b, i, col=None):
+    """b줄 col열(없으면 첫 `{`)의 `{`가 i줄 앞까지 닫히지 않는지. 합계만 세면 닫힌 함수 뒤에 열린 `class Inner {`를 그 함수의 본문으로 읽는다."""
     depth = 0
     for x in range(b, i):
-        for ch in code[x][code[x].index("{") if x == b else 0:]:
+        for ch in code[x][(code[x].index("{") if col is None else col) if x == b else 0:]:
             depth += {"{": 1, "}": -1}.get(ch, 0)
             if depth == 0:
                 return False
     return depth > 0
 
 
-def _var_alive(code, k, name, i):
-    """k줄에서 선언한 `var name`이 i줄에서도 유효한지. 선언 뒤 블록이 먼저 닫히면 끝난 것이고, `if var`, `while var`, `for var`의
-    이름은 그 본문이 닫히면 끝난다."""
-    d = re.search(r"\bvar\s+" + re.escape(name) + r"\b", code[k])
+def _var_alive(code, k, name, i, kw="var"):
+    """k줄에서 선언한 `var name`(kw가 let이면 `let name`)이 i줄에서도 유효한지. 선언 뒤 블록이 먼저 닫히면 끝난 것이고, `if var`,
+    `while var`, `for var`의 이름은 그 본문이 닫히면 끝난다."""
+    d = re.search(r"\b" + kw + r"\s+" + re.escape(name) + r"\b", code[k])
     cond = re.search(r"\b(?:if|while|for)\b", code[k][:d.start()])
     depth, opened = 0, False
     for x in range(k, i):
@@ -857,20 +958,21 @@ def _element_is_value(text, code, decl, base, members, root):
     """`base<members>[key]?.field`가 바꾸는 컬렉션의 원소가 값 타입인지. 원소 타입은 컬렉션 선언(`var items: [K: V]`)에서 읽고,
     이 파일에 없으면 repo에서 찾는다. `var next = items`처럼 다른 이름을 복사했으면 그 이름의 선언을 본다."""
     names = members.split(".")[1:]
-    recv = None
+    recv, explicit = None, False
     if names:
         coll = names[-1]
         recv = base
         via = names[:-1]
     else:
         via = []
-        src = re.search(r"\bvar\s+" + re.escape(base) + r"\s*(?::\s*(\[[^\]=]+\]))?\s*(?:=\s*(?:self\.)?([\w.]+)\s*$)?",
+        src = re.search(r"\bvar\s+" + re.escape(base) + r"\s*(?::\s*(\[[^\]=]+\]))?\s*(?:=\s*(self\.)?([\w.]+)\s*$)?",
                         code[decl])
         if src and src.group(1):
-            return _is_value_name(text, root, _element_of(src.group(1)))
-        if not (src and src.group(2)):
+            return _is_value_name(text, root, _element_of(src.group(1)), _owner_type(code, decl))
+        if not (src and src.group(3)):
             return False
-        parts = src.group(2).split(".")
+        explicit = bool(src.group(2))
+        parts = src.group(3).split(".")
         coll = parts[-1]
         recv = parts[-2] if len(parts) > 1 else None
     pat = re.compile(r"\b(?:var|let)\s+" + re.escape(coll) + r"\s*:\s*(\[[^\]=\n]+\])")
@@ -879,7 +981,7 @@ def _element_is_value(text, code, decl, base, members, root):
     # 모르면 바꾸는 줄을 가진 타입의 같은 이름 컬렉션으로 판단하지 않는다 (ai-agent-ios #1077 Codex 리뷰).
     owner = _owner_type(code, decl)
     if recv:
-        owner = _receiver_type(text, code, decl, owner, recv)
+        owner = _receiver_type(text, code, decl, owner, recv, explicit)
         # `state.other.items`처럼 중간 이름이 있으면 그 이름의 타입을 차례로 따라가 마지막 객체의 타입에서 컬렉션을 찾는다.
         for name in via:
             owner = _member_type(text, root, owner, name) if owner else None
@@ -891,9 +993,10 @@ def _element_is_value(text, code, decl, base, members, root):
     if owner:
         for t in [text] + _repo_texts(root):
             for body in _path_bodies(t, owner):
-                x = pat.search(body)
+                # 안쪽 타입(`Store.Inner.items`)의 같은 이름 컬렉션이 아니라 그 타입이 직접 가진 컬렉션을 본다 (ai-agent-ios #1078 Damon 리뷰).
+                x = pat.search(_direct(body))
                 if x:
-                    return _is_value_name(text, root, _element_of(x.group(1)))
+                    return _is_value_name(text, root, _element_of(x.group(1)), owner)
     for t in [text] + _repo_texts(root):
         x = pat.search(t)
         if x:
@@ -901,22 +1004,39 @@ def _element_is_value(text, code, decl, base, members, root):
     return False
 
 
-def _receiver_type(text, code, i, owner, recv):
+def _receiver_type(text, code, i, owner, recv, explicit=False):
     """i줄에서 쓴 `recv`의 타입 이름. i줄을 감싼 함수의 매개변수와 i줄 앞의 지역 선언(`recv: T`, `let recv = T(`)을 먼저 보고,
     없으면 바꾸는 줄을 가진 타입의 프로퍼티 선언에서 읽는다. 모르면 None.
     같은 이름의 매개변수나 지역 선언은 프로퍼티를 가리므로 프로퍼티보다 먼저 본다. 함수 밖의 다른 함수 매개변수는 보지 않는다
     (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon, Codex 리뷰)."""
-    decl = re.compile(r"\b(?:let|var)\s+" + re.escape(recv) + r"\s*(?::\s*([A-Z][\w.]*)|=\s*([A-Z][\w.]*)\s*\()")
+    decl = re.compile(r"\b(let|var)\s+" + re.escape(recv) + r"\s*(?::\s*([A-Z][\w.]*)|=\s*([A-Z][\w.]*)\s*\()")
     param = re.compile(r"[(,]\s*(?:\w+\s+)?" + re.escape(recv) + r"\s*:\s*(?:inout\s+)?([A-Z][\w.]*)")
-    fs = _outer_func_start(code, i)
-    for k in range(i, -1 if fs is None else fs - 1, -1):
-        x = decl.search(code[k]) or param.search(code[k])
-        if x:
-            return next(g for g in x.groups() if g)
+    # `self.other`는 프로퍼티라 매개변수와 지역 선언을 보지 않는다. 지역 선언은 i줄에서 유효한 것만 보고(끝난 `do { let other }`는
+    # 아님), 매개변수는 i줄을 감싼 함수들의 서명(여러 줄이어도 본문 `{` 앞까지)에서만 읽는다. 호출 인자 `record(other: ValueStore())`는
+    # 선언이 아니다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078, sendbird-ios-distribution #151,
+    # desk-ios #107 Damon 리뷰).
+    heads, s = [], (None if explicit else _func_start(code, i))
+    while s is not None:
+        heads.append(s)
+        t = _func_start(code, s)
+        if t is None or _type_between(code, t, s):
+            break
+        s = t
+    for k in range(i, heads[-1] - 1 if heads else i, -1):
+        if k in heads:
+            h = re.search(r"(?<![.\w])(?:func|init)\b", code[k])
+            b = _body_brace(code, k, h.start(), i + 1) if h else None
+            x = param.search(" ".join(code[k:b[0]] + [code[b[0]][:b[1]]])) if b else None
+            if x:
+                return x.group(1)
+            continue
+        x = decl.search(code[k])
+        if x and _var_alive(code, k, recv, i, x.group(1)):
+            return x.group(2) or x.group(3)
     for body in (_path_bodies(text, owner) if owner else []):
         x = decl.search(body)
         if x:
-            return x.group(1) or x.group(2)
+            return x.group(2) or x.group(3)
     return None
 
 
@@ -939,7 +1059,8 @@ def _owner_type(code, i):
     for k in range(i, -1, -1):
         line = code[k] if k < i else ""
         depth += line.count("}") - line.count("{")
-        m = re.search(r"\b(class|struct|actor|enum|extension)\s+([\w.]+)[^{;]*\{", code[k]) if k < i else None
+        m = re.search(r"\b(class|struct|actor|enum|extension)\s+(?!func\b|var\b|let\b|subscript\b)([\w.]+)[^{;]*\{", code[k]) \
+            if k < i else None
         if m and depth < 0:
             names.insert(0, m.group(2))
             if m.group(1) == "extension":
@@ -955,16 +1076,25 @@ def _path_bodies(src, path):
     parts = path.split(".")
     if len(parts) == 1:
         return _type_bodies(src, path)
-    bodies = _type_bodies(src, parts[0])
-    for p in parts[1:]:
-        bodies = [b for body in bodies for b in _type_bodies(body, p)]
-    return _type_bodies(src, path) + bodies
+    # `extension A.B { final class C {…} }`의 C처럼 앞 경로의 extension 안에서 선언한 타입도 찾는다 (chat-ios #1891, uikit-ios
+    # #1535 Damon 리뷰).
+    out = _type_bodies(src, path)
+    for j in range(1, len(parts)):
+        bodies = _type_bodies(src, ".".join(parts[:j]))
+        for p in parts[j:]:
+            bodies = [b for body in bodies for b in _type_bodies(body, p, direct=True)]
+        out += bodies
+    return out
 
 
-def _type_bodies(src, name):
-    """src에서 `name` 타입(같은 이름의 extension 포함)의 본문들."""
+def _type_bodies(src, name, direct=False):
+    """src에서 `name` 타입(같은 이름의 extension 포함)의 본문들. direct면 src 바로 안에서 선언한 타입만 본다. 더 깊이 중첩된
+    `A.Other.Box`는 A 바로 안의 Box가 아니다 (ai-agent-ios #1077 Damon 리뷰)."""
     out = []
-    for m in re.finditer(r"\b(?:class|struct|actor|enum|extension)\s+" + re.escape(name) + r"\b[^{;]*\{", src):
+    # 이름 뒤의 `.`은 다른 타입이다. `extension A.B`는 A의 본문이 아니고, `extension A.B.C.Nested`는 A.B.C의 본문이 아니다.
+    for m in re.finditer(r"\b(?:class|struct|actor|enum|extension)\s+" + re.escape(name) + r"\b(?!\.)[^{;]*\{", src):
+        if direct and src[:m.start()].count("{") != src[:m.start()].count("}"):
+            continue
         depth, j = 0, m.end() - 1
         for j in range(m.end() - 1, len(src)):
             depth += {"{": 1, "}": -1}.get(src[j], 0)
@@ -974,17 +1104,42 @@ def _type_bodies(src, name):
     return out
 
 
+def _direct(body):
+    """타입 본문에서 안쪽 중괄호 안을 지운 것. 그 타입이 바로 가진 선언만 남는다."""
+    out, depth = [], 0
+    for ch in body:
+        if ch == "}":
+            depth -= 1
+        if depth == 0:
+            out.append(ch)
+        if ch == "{":
+            depth += 1
+    return "".join(out)
+
+
 def _element_of(typ):
     """`[K: V]`, `[V]`의 V."""
     inner = typ.strip()[1:-1]
     return inner.split(":", 1)[1].strip() if ":" in inner else inner.strip()
 
 
-def _is_value_name(text, root, typ):
+def _is_value_name(text, root, typ, ctx=None):
     t = re.sub(r"[?!]$", "", typ.strip())
     if not re.fullmatch(r"[\w.]+", t):
         return False
     short = t.split(".")[-1]
+    # 선언한 타입(ctx) 안에서 쓴 `Box.Entry`나 `Entry`는 ctx와 그 바깥 경로에서 먼저 찾는다. B 안의 `Box.Entry`는 B.Box.Entry이고,
+    # 다른 타입의 같은 이름 Box가 아니다 (uikit-ios #1535, ai-agent-ios #1077 Damon 리뷰).
+    parts = ctx.split(".") if ctx else []
+    for n in range(len(parts), 0, -1):
+        outer = ".".join(parts[:n] + t.split(".")[:-1])
+        for src in [text] + _repo_texts(root):
+            for body in _path_bodies(src, outer):
+                d = _direct(body)
+                if re.search(r"\b(?:class|actor)\s+" + re.escape(short) + r"\b", d):
+                    return False
+                if re.search(r"\b(?:struct|enum)\s+" + re.escape(short) + r"\b", d):
+                    return True
     # `A.Entry`처럼 경로가 있으면 A의 본문 안에서 선언한 Entry를 먼저 본다. 같은 파일에 class `B.Entry`가 있어도 A.Entry가
     # struct이면 값 타입이다 (uikit-ios #1535, ai-agent-ios #1077 Damon 리뷰).
     # 세 단계 이상(`A.Box.Entry`)이면 바깥 경로 전체(`A.Box`)로 찾는다. 마지막 바깥 이름(`Box`)만 쓰면 `B.Box`의 본문을 먼저
@@ -993,9 +1148,10 @@ def _is_value_name(text, root, typ):
         outer = t.rsplit(".", 1)[0]
         for src in [text] + _repo_texts(root):
             for body in _path_bodies(src, outer):
-                if re.search(r"\b(?:class|actor)\s+" + re.escape(short) + r"\b", body):
+                d = _direct(body)
+                if re.search(r"\b(?:class|actor)\s+" + re.escape(short) + r"\b", d):
                     return False
-                if re.search(r"\b(?:struct|enum)\s+" + re.escape(short) + r"\b", body):
+                if re.search(r"\b(?:struct|enum)\s+" + re.escape(short) + r"\b", d):
                     return True
     for src in [text] + _repo_texts(root):
         if re.search(r"\b(?:class|actor)\s+" + re.escape(short) + r"\b", src):
@@ -1100,7 +1256,7 @@ def _check_swap_new_object(path, text, lines, code):
             continue
         if re.match(r"\s*(Int|Bool|Double|String|Date|UUID|Set|Array|Dictionary|\[)", typ):
             continue
-        if b.in_init(i, m.start(1)) or b.protected(i, m.start(1)):
+        if b.in_init(i, m.start(1)) or b.protected(i, m.start(1), own=True):
             continue
         yield i + 1, f"참조형 필드 {m.group(1)}에 새 객체를 잠금 없이 바꿔 끼웁니다"
 
@@ -1133,7 +1289,7 @@ def _check_static_var(path, text, lines, code):
         attr = _prev_attr(code, i)
         if re.search(WRAP, attr):
             continue
-        if b.protected(i, static=True):
+        if b.protected(i, static=True, own=True):
             continue
         # 선언에 nonisolated(unsafe)를 붙였으면 작성자가 동시 접근을 직접 맡는다는 표시라 넘어간다.
         # 타입이나 초기값의 잠금 이름(`[String: NSLock]`)은 보호가 아니다.
@@ -1178,7 +1334,8 @@ def _check_static_var(path, text, lines, code):
                                                                      else r"(?:" + alt + r")\.") + tail)
             return rx_cache[(names, inner)]
         writes = [k for k, l2 in enumerate(code)
-                  if k != i and name in l2 and any(not b.protected(k, mw.start(), static=True) for mw in rx_at(k).finditer(l2))]
+                  if k != i and name in l2 and any(not b.protected(k, mw.start(), static=True, own=types.at(k) == oq)
+                                                   for mw in rx_at(k).finditer(l2))]
         # 쓰는 줄마다 알린다. 선언 한 줄로 알리면 같은 변수에 쓰는 줄을 새로 더해도 기준 목록과 diff 범위에 가려진다.
         # 선언 줄(과 attribute가 있는 윗줄)도 함께 넘긴다. PR이 선언의 보호(@Atomic, nonisolated(unsafe))만 지워도
         # diff 범위가 쓰는 줄의 경고를 버리지 않는다.
@@ -1192,7 +1349,7 @@ def _check_static_var(path, text, lines, code):
         # (ai-agent-ios #1078 Codex 리뷰).
         # 쓰는 자리를 감싼 블록이 부르는 큐의 선언 줄도 넘긴다. 큐를 concurrent로 바꾼 PR도 잡는다 (ai-agent-ios #1078 Codex 리뷰).
         for k in writes:
-            qd = {q for mw in rx_at(k).finditer(code[k]) if not b.protected(k, mw.start(), static=True)
+            qd = {q for mw in rx_at(k).finditer(code[k]) if not b.protected(k, mw.start(), static=True, own=types.at(k) == oq)
                   for q in b.queue_lines(k, mw.start())}
             yield k + 1, f"잠금 없는 static var {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", \
                 decl | _type_heads(types, i) | _type_heads(types, k) | qd, full
@@ -1261,15 +1418,13 @@ def _check_shared_collection(path, text, lines, code):
             key = types.resolve(types.at(i), n, sv)
             if key not in names:
                 continue
-            if b.in_init(i, m.start()) or b.protected(i, m.start()):
+            if b.in_init(i, m.start()) or b.protected(i, m.start(), own=True):
                 continue
             if re.search(r"\b(let|var)\s+" + n + r"\b", l):
                 continue
             # 부르는 자리가 모두 잠금 안인 private 함수(`setLocked`)의 쓰기는 그 잠금이 지킨다. 함수 안에서 다른 큐나 Task로 넘긴
             # 쓰기는 부르는 자리의 잠금이 지키지 않는다 (ai-agent-ios #1078 Codex 리뷰, v2 CacheManager.Template.swift 384행과 385행).
-            calls = _private_helper_calls(code, i)
-            if calls and not any(k in ("task", "task_detached", "async") for k in b.stack_at(i, m.start())) \
-                    and all(b.protected(k, c) for k, c in calls):
+            if _helper_guarded(b, code, i, m.start()):
                 continue
             if i + 1 not in writes.setdefault(key, []):
                 writes[key].append(i + 1)
@@ -1286,6 +1441,54 @@ def _check_shared_collection(path, text, lines, code):
             via = {n for k, _ in (_private_helper_calls(code, w - 1) or []) for n in (k, k + 1)}
             yield w, f"공유 객체의 컬렉션 {full}(선언 {i + 1}행)을 잠금 없이 고칩니다", \
                 decl | via | _type_heads(types, i) | _type_heads(types, w - 1) | b.queue_lines(w - 1, cols[(key, w)]), full
+
+
+def _helper_guarded(b, code, i, col):
+    """i줄 col열의 쓰기가 private 함수 안에 있고, 그 함수를 부르는 자리가 모두 같은 잠금이나 직렬 큐 안에서 바로 부르는 호출인지.
+    함수 참조(`async(execute: setLocked)`, `callback = setLocked`, `return self.setLocked`, `#selector(setLocked)`)는 나중에 잠금 밖에서
+    돌 수 있고, 서로 다른 잠금(lockA, lockB)으로 부르면 두 호출이 겹칠 수 있다. 함수 안의 클로저(완료 콜백, 다른 큐, Task)에서 쓰는
+    줄도 부르는 자리의 잠금이 끝난 뒤에 돈다 (chat-ios #1891, auth-ios #234, uikit-ios #1535, ai-agent-ios #1077, #1078,
+    sendbird-ios-distribution #151, desk-ios #107 Damon 리뷰)."""
+    if b.in_closure(i, col):
+        return False
+    fs = _func_start(code, i)
+    calls = _private_helper_calls(code, i)
+    if not calls:
+        return False
+    name = re.search(r"\bfunc\s+(\w+)", code[fs]).group(1)
+    guards = set()
+    for k, c in calls:
+        if not re.match(re.escape(name) + r"\s*\(", code[k][c:]) or re.search(r"#selector\s*\(\s*(?:self\.)?$", code[k][:c]):
+            return False
+        if not b.protected(k, c, own=True):
+            return False
+        guards.add(_guard_at(b, code, k, c))
+    return len(guards) == 1 and None not in guards
+
+
+def _guard_at(b, code, k, c):
+    """k줄 c열을 지키는 잠금이나 큐의 이름(`self.`는 뗌). 가장 안쪽 sync 블록의 머리(`lock.withLock {`, `queue.sync {`)에서 읽고,
+    없으면 앞의 `lock.lock()`에서 읽는다. 모르면 None."""
+    hs = list(b.hstart[k])
+    for c0, op, h in b.hevents[k]:
+        if c0 >= c:
+            break
+        if op == "push":
+            hs.append(h)
+        elif hs:
+            hs.pop()
+    for kind, h in reversed(list(zip(b.stack_at(k, c), hs))):
+        if kind in ("task", "task_detached", "async", "closure"):
+            return None
+        if kind == "sync":
+            g = re.search(r"((?:\w+\.)*\w+)\s*\??\.\w+\s*(?:\(|\{|$)", h[0].strip())
+            return re.sub(r"^self\.", "", g.group(1)) if g else None
+    if b.locked[k]:
+        for j in range(k, -1, -1):
+            g = re.search(r"((?:\w+\.)*\w+)\.lock\(\)", code[j])
+            if g and LOCK_CALL.search(code[j]):
+                return re.sub(r"^self\.", "", g.group(1))
+    return None
 
 
 def _private_helper_calls(code, i):
@@ -1396,9 +1599,9 @@ def _check_safe_storage(path, text, lines, code):
             for i in range(s0 + 1, min(e0, len(code))):
                 for m in rx.finditer(code[i]):
                     st = b.stack_at(i, m.start())
-                    if not st or st[-1] in ("type", "type_main", "type_actor"):
+                    if not st or st[-1] in TYPE_KINDS:
                         continue  # 선언 줄
-                    if b.in_init(i, m.start()) or b.protected(i, m.start()):
+                    if b.in_init(i, m.start()) or b.protected(i, m.start(), own=True):
                         continue
                     yield i + 1, f"{tname}의 내부 저장소 {m.group(1)}를 큐나 잠금 밖에서 씁니다"
                     break

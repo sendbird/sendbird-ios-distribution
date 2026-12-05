@@ -350,12 +350,12 @@ def _type_heads(joined):
             p += 1
         heads.append([x.start(), x.end(), p, x.group(1), x.group(2)])
     # 전체 경로는 적은 이름들로 만든다. 이미 전체 경로로 바꾼 바깥 타입을 이어 붙이면 세 단계부터 `A.A.B.C`가 된다
-    # (ai-agent-ios #1077 Codex 리뷰).
+    # (ai-agent-ios #1077 Codex 리뷰). `extension A { struct B {…} }`의 B는 바깥 extension의 경로를 붙인 A.B다. extension은 파일
+    # 맨 위에만 있으므로 적은 이름이 전체 경로다 (uikit-ios #1535, auth-ios #234 Damon 리뷰).
     short = [h[4] for h in heads]
     for h in heads:
         if h[3] != "extension":
-            h[4] = ".".join([short[n] for n, o in enumerate(heads) if o[1] <= h[0] and h[2] <= o[2] and o[3] != "extension"]
-                            + [h[4]])
+            h[4] = ".".join([short[n] for n, o in enumerate(heads) if o[1] <= h[0] and h[2] <= o[2]] + [h[4]])
     return [tuple(h) for h in heads]
 
 
