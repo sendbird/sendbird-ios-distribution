@@ -1,0 +1,12 @@
+[
+{"fp": "aeae3d610c04d483", "rule": "INPUT-03", "file": "Sources/MarkdownUI/Sources/MarkdownUI/Extensibility/CachingAsyncImageView.swift", "count": 1},
+{"fp": "0a38a27089723279", "rule": "LOCK-04B", "file": "Sources/MarkdownUI/Sources/MarkdownUI/Extensibility/CachingAsyncImageView.swift", "count": 1},
+{"fp": "705ae9525be58f9a", "rule": "RECUR-01", "file": "Sources/MarkdownUI/Sources/MarkdownUI/Renderer/TextInlineRenderer.swift", "count": 1},
+{"fp": "a4841c52fcd63f64", "rule": "RECUR-01", "file": "Sources/MarkdownUI/Sources/MarkdownUI/Renderer/TextInlineRenderer.swift", "count": 2},
+{"fp": "33d3104a632fdb3c", "rule": "INPUT-06", "file": "Sources/MarkdownUI/Sources/MarkdownUI/Theme/Theme.swift", "count": 1},
+{"fp": "64b2b8c7d29c3bf7", "rule": "INPUT-06", "file": "Sources/MarkdownUI/Sources/MarkdownUI/Theme/Theme.swift", "count": 1},
+{"fp": "45f9e554df8c3f7d", "rule": "INPUT-05", "file": "Sources/MarkdownUI/Sources/MarkdownUI/Views/Blocks/TableView.swift", "count": 1},
+{"fp": "16f0bbe19d80184e", "rule": "MEM-05", "file": "Sources/NetworkImage/Sources/NetworkImage/NetworkImageLoader.swift", "count": 1},
+{"fp": "c34834d779001348", "rule": "RECUR-01", "file": "Sources/Splash/Sources/Splash/Tokenizing/Tokenizer.swift", "count": 4},
+{"fp": "7e35ac650d2db240", "rule": "VIEW-04", "file": "binary-frameworks.yml", "count": 1}
+]

@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -c 'import json,os,subprocess as s,sys;d=sys.stdin.read();e=json.loads(d or \"{}\");H=\"scripts/crash-rules/hook.py\";f=(e.get(\"tool_input\") or {}).get(\"file_path\") or \"\";top=lambda p:s.run([\"git\",\"-C\",p,\"rev-parse\",\"--show-toplevel\"],capture_output=True,text=True).stdout.strip() if p and os.path.isdir(p) else \"\";r=next((t for t in map(top,(os.path.dirname(f),e.get(\"cwd\"),os.getcwd())) if t and os.path.isfile(os.path.join(t,H))),\"\");sys.exit(s.run([sys.executable,\"-I\",os.path.join(r,H),sys.argv[1]],input=d,text=True).returncode if r else 0)' post",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -c 'import json,os,subprocess as s,sys;d=sys.stdin.read();e=json.loads(d or \"{}\");H=\"scripts/crash-rules/hook.py\";f=(e.get(\"tool_input\") or {}).get(\"file_path\") or \"\";top=lambda p:s.run([\"git\",\"-C\",p,\"rev-parse\",\"--show-toplevel\"],capture_output=True,text=True).stdout.strip() if p and os.path.isdir(p) else \"\";r=next((t for t in map(top,(os.path.dirname(f),e.get(\"cwd\"),os.getcwd())) if t and os.path.isfile(os.path.join(t,H))),\"\");sys.exit(s.run([sys.executable,\"-I\",os.path.join(r,H),sys.argv[1]],input=d,text=True).returncode if r else 0)' stop",
+            "timeout": 180
+          }
+        ]
+      }
+    ]
+  }
+}
