@@ -1,10 +1,10 @@
 {
  "source": "sendbird/ios-toolbox",
  "path": "CrashRules",
- "commit": "0ed624cc95fca6d15d523ef1c1748c4f6e1da94d",
+ "commit": "0b81ce8d45dc19108346e5b44a05582600b59ac6",
  "base": "origin/main",
  "files": {
-  ".github/workflows/crash-rules.yml": "5a3fdf284480fb531b2f5db3ef877fffa1d5cd9a6991e3deb0290690e2613197",
+  ".github/workflows/crash-rules.yml": "039d2248ef8baa3793fd963395da08322fdb4645fc74505d7e4cccdf82e2f9b4",
   "AGENTS.md#crash-rules": "e0d73d389279374ffe6b286438868b2cc80dee3aa912cdcc14f2fcbca0402e9d",
   "scripts/crash-rules/.gitignore": "046032151fe6113c18a8d7d9971c557e81129ca1ba244e5263d54b7e0e6f9643",
   "scripts/crash-rules/checks/A_concurrency_data.py": "180992f37c15ccfb7d06163d929d19490add7bfa323c31f5a77ed845dfd9249b",
@@ -51,5 +51,6 @@
    "command": "python3 -I -c 'import json,os,subprocess as s,sys;d=sys.stdin.read();e=json.loads(d or \"{}\");H=\"scripts/crash-rules/hook.py\";f=(e.get(\"tool_input\") or {}).get(\"file_path\") or \"\";top=lambda p:s.run([\"git\",\"-C\",p,\"rev-parse\",\"--show-toplevel\"],capture_output=True,text=True).stdout.strip() if p and os.path.isdir(p) else \"\";r=next((t for t in map(top,(os.path.dirname(f),e.get(\"cwd\"),os.getcwd())) if t and os.path.isfile(os.path.join(t,H))),\"\");sys.exit(s.run([sys.executable,\"-I\",os.path.join(r,H),sys.argv[1]],input=d,text=True).returncode if r else 0)' stop"
   }
  ],
- "swiftlint_refs": []
+ "swiftlint_refs": [],
+ "public_repo": true
 }
