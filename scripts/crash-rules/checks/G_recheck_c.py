@@ -25,6 +25,14 @@ def _empty_picker_types(path, text, lines, code):
             yield i + 1, f"종류 목록 {var}가 비었는지 확인하지 않고 선택 화면에 넘김. 비면 선택 화면을 만들다 예외로 종료"
 
 
+def _depth_between(code, a, b):
+    """a줄부터 b줄 앞까지 열고 닫은 `{`의 차이. 0이면 b줄은 a줄과 같은 블록 단계다."""
+    depth = 0
+    for k in range(a, b):
+        depth += code[k].count("{") - code[k].count("}")
+    return depth
+
+
 def _filled_by_checked_kinds(text, code, i, var):
     """i줄 앞에서 `var list: [...] = []`로 만든 목록을 `if kinds.images { list += [...] }`처럼 조건마다 채웠고, 그 조건 중 하나는 반드시
     참인지. 목록 앞에서 `guard kinds.images || kinds.videos else`를 지났거나, `guard let kinds = self.helper(...)`의 helper가 같은 조건을
@@ -45,6 +53,10 @@ def _filled_by_checked_kinds(text, code, i, var):
         m = re.fullmatch(r"\s*if\s+([\w.]+)\s*\{\s*" + v
                          + r"\s*(?:\+=\s*\[[^\]]+\]|\.append\((?!\s*contentsOf:\s*\[\s*\]\s*\))[^()]+\))\s*\}\s*", code[k])
         if not m:
+            return False
+        # `if enabled { if images { list += … } }`처럼 다른 블록 안에서 채우면 그 줄은 돌지 않을 수 있다. 목록을 선언한 블록의
+        # 맨 위 단계에서 채운 줄만 센다 (auth-ios #234 Damon 리뷰).
+        if _depth_between(code, start + 1, k) != 0:
             return False
         conds.append(m.group(1))
     if not conds:

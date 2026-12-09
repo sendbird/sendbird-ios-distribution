@@ -172,8 +172,10 @@ def _decls(code):
 def _fits_at(decl, code, j, col):
     """j번째 줄 col열의 `(`로 시작하는 호출이 decl의 인자 이름표와 맞는지. 호출을 다 읽지 못하면 맞는 것으로 본다."""
     text, after = _paren_text(code, j, col, limit=1)
-    if text is None or after.lstrip().startswith("{"):
-        return True  # 여러 줄 호출이나 뒤따르는 클로저 인자
+    if text is None:
+        return True  # 여러 줄 호출
+    # 뒤따르는 `{`가 있어도 괄호 안 이름표부터 맞춘다 (chat-ios #1891 Kai 리뷰).
+    trailing = after.lstrip().startswith("{")
     labels = []
     for seg in _split_top(text):
         lm = re.match(r"\s*(\w+)\s*:(?!:)", seg)
@@ -185,7 +187,49 @@ def _fits_at(decl, code, j, col):
         if k >= len(decl["params"]) or decl["params"][k][0] != c:
             return False
         k += 1
+    # 같은 줄에서 if, while, guard, switch, for 조건 안의 호출이면 뒤따르는 `{`는 그 문장의 본문이라 매개변수를 채우지 않는다
+    # (ios-toolbox #28 Codex 리뷰). 그 밖에는 `helper(value: 1) { } onFailure: { }`처럼 클로저 여럿이 남은 매개변수를 채울 수 있고,
+    # 여러 줄 조건의 본문일 수도 있어 그대로 잇는다 (uikit-ios #1535, chat-ios #1891 Damon 리뷰).
+    if trailing and not _in_condition(code[j][:col]):
+        # 첫 클로저는 다음 매개변수를 채우고, 같은 줄에 보이는 `이름표: {`는 남은 매개변수 이름표와 맞아야 한다
+        # (auth-ios #234 Damon 리뷰: `onDone:`을 `onFailure:` overload로 잇지 않는다). 이름표가 안 보이면 그대로 잇는다.
+        for c in _trailing_labels(after):
+            k += 1
+            while k < len(decl["params"]) and decl["params"][k][0] != c and decl["params"][k][1]:
+                k += 1
+            if k >= len(decl["params"]) or decl["params"][k][0] != c:
+                return False
+        return True
     return all(d for _, d in decl["params"][k:])
+
+
+def _in_condition(prefix):
+    """줄 앞부분 prefix 끝의 호출이 같은 문장의 if, while, guard, switch, for 조건에 바로 놓였는지.
+    `consume(if: …)`의 `if:`는 인자 이름표이고 (chat-ios #1891 Kai 리뷰), `if consume(helper() { })`처럼 조건 안에서도
+    괄호 안에 있으면 뒤따르는 `{`는 그 호출의 클로저다."""
+    seg = re.split(r"[{};]", prefix)[-1]
+    last = None
+    for last in re.finditer(r"(?<![\w.#])(?:if|while|guard|switch|for)\b(?!\s*:)", seg):
+        pass
+    if last is None:
+        return False
+    rest = seg[last.end():]
+    return rest.count("(") + rest.count("[") <= rest.count(")") + rest.count("]")
+
+
+def _trailing_labels(after):
+    """`)` 뒤 같은 줄의 trailing closure 중 이름표가 붙은 것들의 이름표. 첫 `{ }` 뒤 중괄호 밖의 `이름표: {`만 센다."""
+    out, depth = [], 0
+    for m in re.finditer(r"[{}]|(\w+)\s*:\s*(?=\{)", after):
+        if m.group(0) == "{":
+            depth += 1
+        elif m.group(0) == "}":
+            depth -= 1
+            if depth < 0:
+                break
+        elif depth == 0:
+            out.append(m.group(1))
+    return out
 
 
 def _calls_to(code, caller, callee, decls, a=None):

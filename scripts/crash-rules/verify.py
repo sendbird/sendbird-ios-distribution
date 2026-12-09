@@ -242,31 +242,179 @@ def _appended_outputs(cmd):
     return [text, _unescape(text)] if "\\" in text else [text]
 
 
-def appends_child_config(line):
-    """이 셸 줄이 .swiftlint.yml 끝에 맨 위 키 child_config 줄을 덧붙이는지."""
-    toks = sh_words(line)
-    if not toks:
+def _resets_lint_config(cmd):
+    """명령 하나가 .swiftlint.yml을 비우거나 다시 만들거나 지우는지. 조건 안에 있어도 그렇다고 본다."""
+    words, k = [], 0
+    while k < len(cmd):
+        kind, v = cmd[k]
+        if kind == "op":
+            target = cmd[k + 1][1] if k + 1 < len(cmd) and cmd[k + 1][0] == "word" else ""
+            # `>>`가 아닌 리디렉션은 어느 fd든 파일을 비운다
+            if v in SH_STDOUT and v not in (">>", "&>>") and os.path.basename(target) == ".swiftlint.yml":
+                return True
+            k += 2
+            continue
+        if kind == "word":
+            words.append(v)
+        k += 1
+    while words and words[0] in SH_LEADING:
+        words.pop(0)
+    if not words:
         return False
-    cmds, cur = [], []
-    for t in toks:
-        if t[0] == "op" and t[1] in SH_SPLIT:
-            cmds.append(cur)
-            cur = []
-        else:
-            cur.append(t)
-    cmds.append(cur)
-    for cmd in cmds:
-        outs = _appended_outputs(cmd)
-        if outs and all(any(CHILD_CONFIG.match(o.rstrip()) for o in out.split("\n")) for out in outs):
-            return True
+    prog, rest = os.path.basename(words[0]), words[1:]
+    named = [os.path.basename(w) == ".swiftlint.yml" for w in rest]
+    if prog in ("cp", "mv", "install", "ln"):
+        return bool(rest) and named[-1]
+    if prog == "rm":
+        return any(named)
+    if prog == "tee":
+        return any(named) and not any(w in ("-a", "--append") for w in rest)
     return False
 
 
+def _after_yaml_head(cmd):
+    """명령 앞의 YAML 목록 표시(`-`)와 키(`script:`)를 뺀 나머지."""
+    i = 0
+    while i < len(cmd) and cmd[i][0] == "word" and re.fullmatch(r"-|[A-Za-z_][\w-]*:", cmd[i][1]):
+        i += 1
+    return cmd[i:]
+
+
+def _runs_swiftlint(cmd):
+    words = [v for kind, v in cmd if kind == "word"]
+    while words and words[0] in SH_LEADING:
+        words.pop(0)
+    return bool(words) and os.path.basename(words[0]) == "swiftlint"
+
+
+def _lint_events(line, state=None):
+    """셸 한 줄에서 .swiftlint.yml에 일어나는 일을 명령 순서대로 (일, 조건) 쌍으로 돌려준다.
+    link는 맨 위 키 child_config 줄을 붙임, reset은 그 파일을 비우거나 다시 만들거나 지움, run은 swiftlint 실행이다.
+    조건은 그 명령을 건너뛰게 할 수 있는 조건들의 번호 튜플이고, 빈 튜플이면 늘 도는 명령이다.
+    state를 넘기면 줄이 끝나도 열린 then/do 본문과 `{ … }`, `( … )`를 다음 줄로 이어 간다. 여러 줄로 쓴
+    `if false; then` 다음 줄의 append도 조건 안이다 (ios-toolbox #28 Kai 리뷰)."""
+    state = {"groups": [], "chain": False, "next": 0} if state is None else state
+    toks = sh_words(line)
+    if not toks:
+        return []
+    # 같은 줄에서 `&&`, `||` 뒤나 then, do, else 뒤의 명령은 앞 명령의 결과에 따라 건너뛸 수 있다. 그런 append는 그 조건 밖의
+    # swiftlint에 연결로 세지 않는다 (ios-toolbox #27 Kai 리뷰). `if printf … >> .swiftlint.yml; then`처럼 조건 자리의 명령은 늘 돈다.
+    # `&&`, `||`의 영향은 `;`, `&`, 줄바꿈에서 끝난다. then, do 본문과 건너뛸 수 있는 `{ … }`는 `;`로 이어져도 fi, done, `}`까지
+    # 이어진다 (chat-ios #1891 Damon 리뷰). 건너뛸 수 있는 `( … )`도 같다. 괄호 안의 `&&`, `||`는 괄호가 닫히면 끝난다
+    # (ios-toolbox #28 Codex 리뷰).
+    cmds, cur = [], []
+    chain = state["chain"]    # 같은 목록에서 `&&`나 `||` 뒤
+    groups = state["groups"]  # 열린 then/do 본문, `{ … }`, `( … )`. [종류, 조건 번호(건너뛸 수 없으면 None), 열 때의 chain]
+    guard = ()                # 지금 명령의 조건
+
+    def fresh():
+        state["next"] += 1
+        return state["next"]
+
+    def outer():
+        return tuple(g[1] for g in groups if g[1] is not None)
+
+    def here():
+        return outer() + ((fresh(),) if chain else ())
+
+    for t in toks:
+        if t[0] == "op" and t[1] in SH_SPLIT:
+            cmds.append((cur, guard))
+            if t[1] in ("&&", "||"):
+                chain = True
+            elif t[1] in (";", ";;", "&"):
+                chain = False
+            elif t[1] == "(":
+                g = here()
+                groups.append(["(", fresh() if g != outer() else None, chain])
+                chain = False
+            elif t[1] == ")" and groups and groups[-1][0] == "(":
+                chain = groups.pop()[2]
+            cur = []
+            continue
+        if not cur and t[0] == "word":
+            w = t[1]
+            # elif의 then이 본문을 다시 열므로 앞 본문은 여기서 닫는다
+            if w in ("fi", "done", "elif") and groups and groups[-1][0] == "body":
+                groups.pop()
+            elif w == "}" and groups and groups[-1][0] == "{":
+                groups.pop()
+            guard = here()
+            if w in ("then", "do"):
+                groups.append(["body", fresh(), chain])
+                guard = outer()
+            elif w == "else" and groups and groups[-1][0] == "body":
+                # else 본문은 then 본문과 다른 조건이다
+                groups[-1][1] = fresh()
+                guard = outer()
+            elif w == "elif":
+                guard = outer() + (fresh(),)
+            elif w == "{":
+                groups.append(["{", fresh() if guard != outer() else None, chain])
+                guard = outer()
+        elif not cur:
+            guard = here()
+        cur.append(t)
+    cmds.append((cur, guard))
+    # 줄바꿈은 `;`처럼 `&&`, `||`의 영향을 끝낸다. 줄 끝의 `&&`, `||`는 다음 줄로 이어진다
+    state["chain"] = toks[-1][0] == "op" and toks[-1][1] in ("&&", "||")
+    events = []
+    for cmd, g in cmds:
+        # `--config .swiftlint.crash-rules.yml`을 넘긴 실행은 그 실행 하나가 연결된 것이다. 스크립트 전체를 연결로 보지 않는다
+        # (ios-toolbox #28 Kai 리뷰: 그 뒤의 일반 `swiftlint`는 따로 확인한다)
+        # 그 명령이 실제로 swiftlint를 부를 때만이다. `echo --config …`처럼 옵션 글자만 있는 명령은 실행이 아니다 (ios-toolbox #28 Kai 리뷰).
+        # XcodeGen의 `- script: swiftlint --config …`처럼 한 줄에 쓴 YAML 머리(`-`, `script:`)는 건너뛰고 본다.
+        if CONFIG_ARG.search(" ".join(v for kind, v in cmd if kind == "word") + " ") and _runs_swiftlint(_after_yaml_head(cmd)):
+            events.append(("linked_run", g))
+            continue
+        if _resets_lint_config(cmd):
+            events.append(("reset", g))
+        outs = _appended_outputs(cmd)
+        if outs and all(any(CHILD_CONFIG.match(o.rstrip()) for o in out.split("\n")) for out in outs):
+            events.append(("link", g))
+        if _runs_swiftlint(cmd):
+            events.append(("run", g))
+    return events
+
+
+def appends_child_config(line):
+    """이 셸 줄이 끝났을 때 .swiftlint.yml 끝에 맨 위 키 child_config 줄이 늘 붙어 있는지."""
+    linked = None
+    for e, g in _lint_events(line):
+        if e == "link":
+            linked = g if linked is None or len(g) < len(linked) else linked
+        elif e == "reset":
+            linked = None
+    return linked == ()
+
+
 def lint_linked(rel, text):
-    """SwiftLint가 실제로 .swiftlint.crash-rules.yml을 읽는 설정인지. 주석 처리한 줄은 세지 않는다."""
+    """SwiftLint가 실제로 .swiftlint.crash-rules.yml을 읽는 설정인지. 주석 처리한 줄은 세지 않는다.
+    빌드 스크립트는 명령 순서대로 본다. child_config를 붙인 뒤 .swiftlint.yml을 다시 만들거나 지우면 연결이 끊기고,
+    swiftlint를 부르는 줄이 있으면 그 자리에서 연결이 남아 있어야 한다 (ios-toolbox #26 Kai 리뷰).
+    조건 안의 append는 swiftlint가 같은 조건 안에 있을 때만 연결이다. uikit처럼 `if which swiftlint; then` 안에서
+    붙이고 부르면, swiftlint가 돌 때 append도 이미 돌았다 (ios-toolbox #28 Kai 리뷰)."""
     if os.path.basename(rel) == ".swiftlint.yml":
         return any(CHILD_CONFIG.match(l.rstrip()) for l in text.split("\n"))
-    return any(CONFIG_ARG.search(l) or appends_child_config(l) for l in text.split("\n") if not l.lstrip().startswith("#"))
+    # 모든 swiftlint 실행이 연결된 뒤여야 한다. 조건 안에서 붙이고 부른 실행이 맞아도, 그 조건 밖의 다음 실행에는
+    # 연결이 없을 수 있다 (ios-toolbox #28 Kai 리뷰: `if false; then … swiftlint; fi` 뒤의 `swiftlint`).
+    links, ran = [], False
+    state = {"groups": [], "chain": False, "next": 0}
+    for l in text.split("\n"):
+        if l.lstrip().startswith("#"):
+            continue
+        for e, g in _lint_events(l, state):
+            if e == "linked_run":
+                ran = True
+            elif e == "run":
+                if not any(g[:len(k)] == k for k in links):
+                    return False
+                ran = True
+            elif e == "link":
+                links.append(g)
+            else:
+                links = []
+    return ran or () in links
 
 
 def read(root, rel):
@@ -394,6 +542,10 @@ def problems(root, allow_dirty=False):
                 out.append((rel, "manifest에 없는 파일입니다. 규칙은 ios-toolbox에서 더해 주세요. " + HOW))
     out += hook_problems(read(root, os.path.join(".claude", "settings.json")), man)
     out += level_problems(root)
+    if ".swiftlint.crash-rules.yml" in man["files"] and not man.get("swiftlint_refs"):
+        # SwiftLint 설정을 넣었는데 연결이 하나도 없으면 빌드 중 검사가 꺼진 것이다 (ios-toolbox #26 Kai 리뷰)
+        out.append((MANIFEST, "SwiftLint 설정(.swiftlint.crash-rules.yml)을 넣었지만 연결한 곳(swiftlint_refs)이 없습니다. "
+                              "빠지면 빌드 중 검사가 꺼집니다. " + HOW))
     for rel in man.get("swiftlint_refs", []):
         data = read(root, rel)
         if data is None or not lint_linked(rel, data.decode("utf-8", "ignore")):
