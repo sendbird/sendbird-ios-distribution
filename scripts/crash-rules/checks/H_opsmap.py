@@ -79,6 +79,19 @@ def _depth(text):
     return text.count("{") - text.count("}")
 
 
+def _after_repeat(text, at):
+    """at 바로 앞이 `repeat { … }` 블록의 닫는 `}`인지."""
+    q = len(text[:at].rstrip()) - 1
+    if q < 0 or text[q] != "}":
+        return False
+    depth = 0
+    for o in range(q, -1, -1):
+        depth += {"}": 1, "{": -1}.get(text[o], 0)
+        if depth == 0:
+            return bool(re.search(r"\brepeat\s*$", text[:o]))
+    return False
+
+
 def _local_live(text, name, at):
     """text 안의 지역 선언 `let name`, `var name` 가운데 at 자리에서 아직 유효한 것이 있는지. 선언을 감싼 블록이 at 전에 끝났으면
     그 이름은 블록 밖에서 다시 바깥의 이름이다. 안쪽 if나 do에서 끝난 `guard let db = handle` 뒤의 `sqlite3_close(db)`는 저장
@@ -87,7 +100,11 @@ def _local_live(text, name, at):
     # 유효하다. 본문이 끝난 뒤의 `sqlite3_close(db)`는 저장 프로퍼티 db를 닫는다 (chat-ios #1891, uikit-ios #1535,
     # ai-agent-ios #1077, #1078, desk-ios #107 Damon 리뷰).
     conds = []
-    for k in re.finditer(r"\b(?:if|while)\b", text):
+    for k in re.finditer(r"(?<!#)\b(?:if|while)\b", text):
+        # `#if DEBUG`는 컴파일 조건이고, `repeat { … } while x`의 while은 본문이 없다. 둘 다 다음 `{`까지를 조건으로 읽으면
+        # 그 사이의 `var db`를 조건의 binding으로 보게 된다 (chat-ios #1891, auth-ios #234 Damon 리뷰).
+        if k.group(0) == "while" and _after_repeat(text, k.start()):
+            continue
         p, depth = k.end(), 0
         while p < len(text) and not (text[p] == "{" and depth == 0):
             depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(text[p], 0)

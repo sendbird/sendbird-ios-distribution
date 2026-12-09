@@ -13,7 +13,8 @@ WRAP = r"@(Atomic|InternalAtomic|SBUAtomic|SBAAtomic|MainActor|UserDefault|Codab
 SYNC_OPEN = re.compile(
     r"(\.sync\b|\bsync\s*\(|\.blockingAsync\b|\.withLock\b|\bwithLock\b|\bwithFieldLock\b|\.atomicMutate\b|\batomicMutate\b"
     r"|\.mutate\s*\(|\.performAndWait\b|flags:\s*\.barrier|\bMainActor\.run\b|\bMainActor\.assumeIsolated\b"
-    r"|\bDispatchQueue\.main\.(a?sync|asyncAfter)\b|[qQ]ueue\w*\s*\??\.(async|asyncAfter|addOperation)\b)[^{]*$")
+    r"|\bDispatchQueue\.main\.(a?sync|asyncAfter)\b|\bOperationQueue\.main\.addOperation\b"
+    r"|[qQ]ueue\w*\s*\??\.(async|asyncAfter|addOperation)\b)[^{]*$")
 TYPE_OPEN = re.compile(r"\b(class|struct|enum|extension|actor|protocol)\b[^{]*$")
 FUNC_OPEN = re.compile(r"(\bfunc\b|\binit\s*[?!]?\s*(<[^>]*>)?\s*\(|\bdeinit\b|\bsubscript\b|\bget\b|\bset\b|\bdidSet\b|\bwillSet\b|\bvar\b[^=]*:)[^{]*$")
 CTRL_OPEN = re.compile(r"^\s*(\}\s*)?(if|guard|for|while|switch|else|do|catch|repeat|defer|case|default)\b")
@@ -96,6 +97,23 @@ class Blocks:
         # 같은 파일에서 `DispatchQueue(label:)`로 만든 큐 이름. `lockQ`처럼 이름에 queue가 없어도 그 큐의 async는
         # 같은 큐에서 돈다 (desk-ios #107 Damon 리뷰).
         self.queue_names = {q[0] for q in self.queues}
+        # 직렬로 설정한 OperationQueue 이름. 기본 OperationQueue()는 여러 작업을 동시에 돌려 `addOperation` 블록이 보호가 아니다
+        # (ios-toolbox #26 Kai 리뷰). 큐에 바로 `maxConcurrentOperationCount = 1`을 대입하거나, 초기화 클로저 안에서 설정한 큐만 직렬이다.
+        self.serial_ops = {m.group(1) for m in re.finditer(r"\b(\w+)\s*\.\s*maxConcurrentOperationCount\s*=\s*1\b", joined)}
+        for m in re.finditer(r"\b(?:let|var)\s+(\w+)[^=\n{]*=\s*\{", joined):
+            body = joined[m.end() - 1:close.get(m.end() - 1, m.end())]
+            if re.search(r"\bmaxConcurrentOperationCount\s*=\s*1\b", body):
+                self.serial_ops.add(m.group(1))
+        # `OperationQueue.main`은 메인 스레드에서 하나씩 돌리는 직렬 큐라, 그 큐를 받아 둔 이름도 직렬이다 (uikit-ios #1535 Damon 리뷰).
+        # 이름으로만 찾으므로 파일 안에서 그 이름이 이 선언 하나뿐일 때만 직렬로 본다. 다른 타입의 같은 이름 선언, 다시 대입,
+        # 같은 이름의 매개변수가 있으면 어느 큐인지 모르므로 직렬로 보지 않는다 (ios-toolbox #28 Kai 리뷰, chat-ios #1891 Damon 리뷰).
+        for m in re.finditer(r"\b(?:let|var)\s+(\w+)\s*(?::\s*OperationQueue\s*)?=\s*OperationQueue\s*\.\s*main\b(?!\s*\.)", joined):
+            n = re.escape(m.group(1))
+            if (len(re.findall(rf"\b(?:let|var)\s+{n}\b", joined)) == 1
+                    and len(re.findall(rf"(?<![\w.])(?:self\s*\.\s*)?{n}\s*=(?!=)", joined)) == 1
+                    and not re.search(rf"[(,]\s*(?:\w+\s+)?{n}\s*:", joined)
+                    and not re.search(rf"\b{n}\s*(?:,\s*\w+\s*)*\bin\b", joined)):
+                self.serial_ops.add(m.group(1))
         for i, line in enumerate(code):
             self.start.append(list(stack))
             self.hstart.append(list(heads))
@@ -133,7 +151,7 @@ class Blocks:
                     hidden = set() if qual else self._hidden(stack, heads, i, c)
                     kind = self._kind(head, stack, prev if head is not prev else "",
                                       self._concurrent_at(i, c, qual.group(1) if qual else None), self.queue_names - hidden,
-                                      hidden)
+                                      hidden, self.serial_ops)
                     ext = re.search(r"\bextension\s+([\w.]+)", head) if kind == "type" else None
                     # actor의 extension은 그 actor의 자기 저장소에만 격리로 친다. extension 안의 전역 컨테이너, 콜백의 지역 변수, 다른
                     # 객체는 앞 검사기처럼 본다 (desk-ios #107 Damon 리뷰).
@@ -356,7 +374,7 @@ class Blocks:
         return out
 
     @staticmethod
-    def _kind(head, stack, prev="", concurrent=(), queues=(), hidden=()):
+    def _kind(head, stack, prev="", concurrent=(), queues=(), hidden=(), serial_ops=None):
         t = TASK_OPEN.search(head)
         if t:
             return "task_detached" if t.group(3) == "detached" else "task"
@@ -367,6 +385,11 @@ class Blocks:
             # (sendbird-ios-distribution #151 Damon 리뷰).
             # barrier는 `flags: .barrier`나 `flags: [.barrier, …]`로 쓴다 (chat-ios #1891 Damon 리뷰).
             if q and q.group(1) in hidden:
+                pass
+            elif (serial_ops is not None and re.search(r"\.addOperation\b[^{]*$", head)
+                  and not re.search(r"\.(?:a?sync|asyncAfter)\b|withLock|performAndWait", head)
+                  and not (q and q.group(1) in serial_ops)
+                  and not re.search(r"\bOperationQueue\.main\.addOperation\b[^{]*$", head)):
                 pass
             elif not (q and q.group(1) in concurrent and not re.search(r"flags:\s*(?:\.barrier|\[[^\]]*\.barrier)", head)):
                 return "sync"
@@ -911,18 +934,29 @@ def _func_start(code, i):
 
 def _body_brace(code, k, col, i):
     """k줄 col열에서 시작한 함수 머리의 본문 `{` 자리 (줄, 열). 매개변수 괄호 안의 `{}`(기본값 클로저 `completion: () -> Void = {}`)는
-    본문이 아니다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon 리뷰). 12줄 안에 없으면 None."""
+    본문이 아니다 (chat-ios #1891, auth-ios #234, ai-agent-ios #1077 Damon 리뷰). 서명 길이로 자르지 않고 괄호 짝을 따라간다
+    (uikit-ios #1535, ai-agent-ios #1078 Kai 리뷰). 괄호 밖에서 다음 선언이나 `}`를 만나면 본문 없는 선언(protocol 요구 사항)이라 None."""
     depth = 0
-    for x in range(k, min(i, k + 12)):
+    for x in range(k, i):
+        if x > k and depth == 0 and _DECL_START.match(code[x]):
+            return None
         for c in range(col if x == k else 0, len(code[x])):
             ch = code[x][c]
             if ch == "(":
                 depth += 1
             elif ch == ")":
                 depth -= 1
+            elif depth == 0 and ch == "}":
+                return None
             elif ch == "{" and depth == 0:
                 return x, c
     return None
+
+
+# 함수 머리가 끝난 뒤 괄호 밖에서 새 줄이 이렇게 시작하면 앞 함수에는 본문이 없다
+_DECL_START = re.compile(r"\s*(?:@\w|#\w|(?:public|private|fileprivate|internal|open|final|override|static|class|mutating|nonisolated|"
+                         r"convenience|required|func|init|deinit|var|let|case|subscript|typealias|associatedtype|struct|enum|protocol|"
+                         r"extension|actor)\b)")
 
 
 def _stays_open(code, b, i, col=None):

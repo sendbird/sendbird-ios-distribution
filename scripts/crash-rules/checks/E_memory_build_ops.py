@@ -166,9 +166,11 @@ def _check_url_session(path, text, lines, code):
 
 
 def _in_init_signature(code, i, col):
-    """i줄 col열이 아직 닫히지 않은 `init(` 매개변수 목록 안인지. 여러 줄로 나눈 서명은 앞 8줄까지 본다."""
-    depth = 0
-    for k in range(i, max(-1, i - 9), -1):
+    """i줄 col열이 아직 닫히지 않은 `init(` 매개변수 목록 안인지. 서명 길이로 자르지 않고 괄호 짝을 따라 거슬러 올라간다
+    (uikit-ios #1535, ai-agent-ios #1078 Kai 리뷰). 짝이 없는 `{`를 먼저 만나면 함수 본문 안이라 매개변수 목록이 아니다.
+    앞 매개변수의 기본값 클로저 `{ … }`는 짝이 맞아 지나간다."""
+    depth = brace = 0
+    for k in range(i, max(-1, i - 400), -1):
         line = code[k][:col] if k == i else code[k]
         for j in range(len(line) - 1, -1, -1):
             ch = line[j]
@@ -178,6 +180,12 @@ def _in_init_signature(code, i, col):
                 if depth == 0:
                     return bool(re.search(r"\binit\s*[?!]?\s*(?:<[^>]*>)?\s*$", line[:j]))
                 depth -= 1
+            elif ch == "}":
+                brace += 1
+            elif ch == "{":
+                if brace == 0:
+                    return False
+                brace -= 1
     return False
 
 
