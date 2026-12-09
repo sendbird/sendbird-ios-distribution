@@ -1,7 +1,7 @@
 {
  "source": "sendbird/ios-toolbox",
  "path": "CrashRules",
- "commit": "cc10c70d1b6fc7df6f2b0b217369fbf747c58fdb",
+ "commit": "861beea60d09b804261804d4530b2f5020a522ef",
  "base": "origin/main",
  "files": {
   ".github/workflows/crash-rules.yml": "039d2248ef8baa3793fd963395da08322fdb4645fc74505d7e4cccdf82e2f9b4",
