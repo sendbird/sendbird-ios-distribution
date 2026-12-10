@@ -99,9 +99,11 @@ jobs:
           git fetch origin main
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
             git fetch origin "$branch:$branch"
+            echo "REMOTE_BRANCH_SHA=$(git rev-parse "$branch")" >> "$GITHUB_ENV"
             git switch "$branch"
             git rebase origin/main
           else
+            echo "REMOTE_BRANCH_SHA=" >> "$GITHUB_ENV"
             git switch -c "$branch" origin/main
           fi
 
@@ -131,7 +133,12 @@ jobs:
 
           git add "$DESTINATION"
           git commit -m "Publish ${POD_NAME} ${VERSION} private spec"
-          git push --set-upstream origin "$PUBLISH_BRANCH"
+          # The rebase rewrites an existing branch, so overwrite it only if nobody pushed since it was fetched.
+          if [[ -n "$REMOTE_BRANCH_SHA" ]]; then
+            git push --set-upstream --force-with-lease="refs/heads/${PUBLISH_BRANCH}:${REMOTE_BRANCH_SHA}" origin "$PUBLISH_BRANCH"
+          else
+            git push --set-upstream origin "$PUBLISH_BRANCH"
+          fi
 
       - name: Open or update private spec PR
         id: pull_request
