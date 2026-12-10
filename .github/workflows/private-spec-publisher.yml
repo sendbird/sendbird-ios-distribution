@@ -92,6 +92,10 @@ jobs:
           set -euo pipefail
           branch="private-spec/${POD_NAME}-${VERSION}"
 
+          # The rebase below commits, so the identity must be set before it.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git fetch origin main
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
             git fetch origin "$branch:$branch"
@@ -119,8 +123,6 @@ jobs:
           VERSION: ${{ steps.validate.outputs.version }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           if [[ -z "$(git status --porcelain -- "$DESTINATION")" ]]; then
             echo "No private spec changes to commit."
@@ -146,7 +148,9 @@ jobs:
             exit 0
           fi
 
-          if pr_url=$(gh pr view "$PUBLISH_BRANCH" --json url --jq .url 2>/dev/null); then
+          # gh pr view <branch> also returns a closed PR, such as one left by a release dry run.
+          pr_url=$(gh pr list --head "$PUBLISH_BRANCH" --base main --state open --json url --jq '.[0].url // empty')
+          if [[ -n "$pr_url" ]]; then
             echo "Updated existing PR: $pr_url"
           else
             pr_url=$(gh pr create \
@@ -162,6 +166,7 @@ jobs:
         if: ${{ !inputs.dry_run && steps.pull_request.outputs.pr_url != '' }}
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN_FOR_PR_APPROVAL }}
+          PR_URL: ${{ steps.pull_request.outputs.pr_url }}
         run: |
           set -euo pipefail
 
@@ -170,7 +175,7 @@ jobs:
             exit 1
           fi
 
-          gh pr review "$PUBLISH_BRANCH" \
+          gh pr review "$PR_URL" \
             --approve \
             --body "Approved by private spec publisher automation."
 
@@ -178,10 +183,11 @@ jobs:
         if: ${{ !inputs.dry_run && steps.pull_request.outputs.pr_url != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ steps.pull_request.outputs.pr_url }}
         run: |
           set -euo pipefail
 
-          gh pr merge "$PUBLISH_BRANCH" \
+          gh pr merge "$PR_URL" \
             --auto \
             --squash \
             --delete-branch
