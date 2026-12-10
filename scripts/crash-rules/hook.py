@@ -81,7 +81,7 @@ def post(ev):
     if not root or not os.path.exists(os.path.join(root, SCAN_DIR, "scan.py")):
         return 0
     rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
-    hits = run_scan(root, ["--files", rel])
+    hits = run_scan(root, ["--file", rel])
     errs = [h for h in hits if h["level"] == "error"]
     warns = [h for h in hits if h["level"] != "error"]
     if errs:

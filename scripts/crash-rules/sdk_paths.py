@@ -16,3 +16,22 @@ SDK_DIRS = (r"SendbirdChat|Sources/SendbirdAuth|SendbirdUIKit|SendbirdSwiftUI|Pa
             r"|Sources/SendbirdAIAgentMessenger/Sources|AIAgentMessenger")
 # 규칙의 "files"에 쓰는 경로 정규식
 SDK = r"^(" + SDK_DIRS + r")/"
+
+
+def decode_source(data):
+    """소스 파일 바이트를 글자로 바꾼다. BOM이 있으면 그 인코딩(UTF-16, UTF-8)으로, 없으면 UTF-8로 읽고 못 읽는 바이트는 버린다.
+    Xcode는 UTF-16 Swift 파일도 컴파일하므로 검사도 같은 글자를 봐야 한다 (ios-toolbox #34 Kai 리뷰)."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = data.decode("utf-16", errors="ignore")
+    elif data[:3] == b"\xef\xbb\xbf":
+        text = data[3:].decode("utf-8", errors="ignore")
+    else:
+        text = data.decode("utf-8", errors="ignore")
+    # 텍스트 모드로 열 때처럼 줄 끝(\r\n, \r)을 \n으로 맞춘다. 규칙이 줄 끝을 \n으로 가정한다.
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_source(path):
+    """파일을 decode_source로 읽는다. 검사기와 scan.py가 모두 이것으로 읽어 같은 글자와 줄 번호를 본다."""
+    with open(path, "rb") as fh:
+        return decode_source(fh.read())

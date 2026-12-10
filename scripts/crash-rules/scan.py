@@ -8,7 +8,8 @@
   python3 scan.py --root <repo> --baseline b.json   # 기준 목록에 없는 새 위반만
   python3 scan.py --root <repo> --write-baseline b.json
   python3 scan.py --list                            # 규칙 목록
-  python3 scan.py --root <repo> --files a.swift,b.swift --baseline b.json   # 지정한 파일만 (Claude Code 훅)
+  python3 scan.py --root <repo> --files a.swift,b.swift --baseline b.json   # 지정한 파일만
+  python3 scan.py --root <repo> --file 'a,b.swift'                         # 한 파일씩, 이름에 쉼표가 있어도 됨 (Claude Code 훅)
   python3 scan.py --root <repo> --diff origin/develop --worktree            # 커밋 안 한 변경과 새 파일까지
   python3 scan.py --root <repo> --diff origin/develop --guard-baseline scripts/crash-rules/baseline.json
                                                     # 기준 목록이 base보다 늘었으면 실패
@@ -38,13 +39,14 @@ diff 모드의 범위: 걸린 줄이 바뀐 줄이거나, 걸린 줄을 감싼 �
 억제: 해당 줄이나 바로 윗줄에 `// crash-rule:ignore FIELD-01 이유`를 쓴다. 여러 규칙은 `FIELD-01, TEAR-01 이유`.
 규칙 id는 정확히 같은 것만 끈다. 이유 안의 글자는 규칙 id로 읽지 않는다. 실제 주석만 읽고 문자열 안의 같은 글자는 무시한다.
 """
-import argparse, collections, hashlib, importlib.util, io, json, os, re, subprocess, sys, tokenize
+import argparse, collections, difflib, hashlib, importlib.util, io, json, os, re, subprocess, sys, tokenize
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # checks/*.py가 sdk_paths.py를 읽는다. -I로 실행하면 스크립트 폴더가 sys.path에 없어 붙인다.
 # 맨 뒤에 붙여 같은 폴더의 파일이 표준 라이브러리 이름을 가로채지 못하게 한다.
 if HERE not in sys.path:
     sys.path.append(HERE)
+from sdk_paths import decode_source, read_source  # noqa: E402  BOM을 보고 소스를 읽는다
 DEFAULT_SKIP = r"(^|/)(Tests?|UnitTests|IntegrationTests|.*Tests|Pods|Carthage|\.build|DerivedData|Sample[^/]*|Example[^/]*|fastlane|vendor|ThirdParty)/"
 # calls-ios의 테스트 도우미 폴더(SendBirdCallTestHelpers)도 뺀다.
 # source: https://github.com/sendbird/sendbird-calls-ios/blob/master/SendBirdCalls.podspec (Calls SDK 이름)
@@ -54,6 +56,7 @@ ROOT_SKIP = r"^(SendbirdChatTestHelper|QuickStart|SBUIKitTest-Swift5|SBUSnippetT
 GENERATED_SKIP = r"(^|/)(ProtoBuf|SwiftProtobuf|DemoSupport|Starscream)/|\.pb\.swift$"
 CACHE_DIR = os.environ.get("CRASH_RULES_CACHE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache"))
 # 억제 주석: 규칙 id 목록(쉼표로 구분)과 이유. id 뒤에는 단어 경계가 와야 해서 `INPUT-10 INSTALL`의 INSTALL은 이유다.
+# ALL은 규칙을 모두 끄던 문서 밖 id라 없앴다. 형식 오류 대신 「없는 id」로 알리려고 읽기만 한다 (2026-12-10 Codex 리뷰).
 _ID = r"(?:[A-Z]+-[0-9A-Z]+|ALL)\b"
 IGNORE_FULL = re.compile(r"crash-rule:ignore\s+(" + _ID + r"(?:\s*,\s*" + _ID + r")*)(.*)$")
 
@@ -547,7 +550,7 @@ def suppressed(lines, n, rid):
     for j in (n - 1, n - 2):
         if 0 <= j < len(lines):
             ids, _ = ignore_ids(lines[j])
-            if ids and (rid in ids or "ALL" in ids):
+            if ids and rid in ids:
                 return True
     return False
 
@@ -564,13 +567,47 @@ def _git_path(p):
 
 def _line_count(root, f):
     try:
-        with open(os.path.join(root, f), encoding="utf-8", errors="ignore") as fh:
-            return sum(1 for _ in fh)
+        return sum(1 for _ in io.StringIO(read_source(os.path.join(root, f))))
     except OSError:
         return 0
 
 
-def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None, gone=None):
+_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+
+
+def _utf16_lines(root, old_ref, old_path, f, worktree, added, touched):
+    """UTF-16 파일이면 git의 hunk 줄 번호 대신 글자로 바꾼 두 판을 비교해 added와 touched[f]를 다시 채운다.
+    git은 0x0A 바이트마다 줄을 나누는데, UTF-16에서는 한글이나 한자의 바이트에도 0x0A가 들어 있어(「갊」 U+AC0A 등)
+    줄 번호가 밀린다 (ios-toolbox #34 Kai 리뷰). UTF-16이 아니면 아무것도 하지 않는다."""
+    if worktree:
+        try:
+            with open(os.path.join(root, f), "rb") as fh:
+                new_b = fh.read()
+        except OSError:
+            return
+    else:
+        r = subprocess.run(["git", "-C", root, "show", f"HEAD:{f}"], capture_output=True)
+        if r.returncode:
+            return
+        new_b = r.stdout
+    r = subprocess.run(["git", "-C", root, "show", f"{old_ref}:{old_path}"], capture_output=True)
+    old_b = r.stdout if r.returncode == 0 else b""
+    if new_b[:2] not in _UTF16_BOMS and old_b[:2] not in _UTF16_BOMS:
+        return
+    old, new = decode_source(old_b).split("\n"), decode_source(new_b).split("\n")
+    if not old_b:
+        old = []
+    a, t = set(), set()
+    # git -U0의 hunk와 같은 뜻으로 채운다: 바뀐 줄은 added와 touched, 줄만 지운 자리는 그 앞뒤 줄을 touched
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if tag in ("replace", "insert"):
+            a.update(range(j1 + 1, j2 + 1))
+        elif tag == "delete":
+            t.update((j1, j1 + 1))
+    added[f], touched[f] = a, t | a
+
+
+def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None, gone=None, entered=None):
     """base에서 갈라진 뒤 바뀐 줄. (added, touched) 두 dict를 돌려준다. 키는 파일, 값은 줄 번호(1부터) 집합.
 
     added   새로 들어오거나 바뀐 줄.
@@ -579,24 +616,36 @@ def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None, gone
     whole_if(원래 경로, 옮긴 경로)가 참인 이동은 옮긴 파일 전체를 바뀐 줄로 본다. 내용이 같은 이동은 hunk가 없어
     그대로 두면 검사에서 빠진다. SDK 안에서 옮긴 파일까지 전체로 보면 기준 목록의 기존 위반이 새 위반으로 나와서 나눈다.
     gone에 리스트를 주면 지운 파일은 (경로, None), 옮긴 파일은 (원래 경로, 옮긴 경로)로 채운다.
+    entered에 dict를 주면 whole_if가 참인 이동을 전체로 넓히지 않고 {옮긴 경로: 원래 경로}로 적기만 한다. 전체로 볼 규칙은
+    부르는 쪽이 정한다(새로 범위에 든 규칙만).
     """
     pats = [f"*{e}" for e in exts]
+    # --text: `-diff` 속성 등으로 git이 바이너리로 보는 파일도 줄 단위 diff를 낸다. 없으면 hunk 없이 빠진다 (2026-12-10 Codex 리뷰).
     if worktree:
         mb = subprocess.run(["git", "-C", root, "merge-base", base, "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-        cmd = ["git", "-C", root, "-c", "core.quotePath=false", "diff", "-U0", mb, "--"] + pats
+        cmd = ["git", "-C", root, "-c", "core.quotePath=false", "diff", "--text", "-U0", mb, "--"] + pats
     else:
-        cmd = ["git", "-C", root, "-c", "core.quotePath=false", "diff", "-U0", f"{base}...HEAD", "--"] + pats
-    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        cmd = ["git", "-C", root, "-c", "core.quotePath=false", "diff", "--text", "-U0", f"{base}...HEAD", "--"] + pats
+    # --text는 인코딩을 바꾸지 않아 UTF-16 파일의 바이트가 그대로 나온다. 파일을 읽을 때처럼 못 읽는 바이트는 버린다.
+    # 엄격하게 읽으면 그런 파일 하나에 검사 전체가 예외로 끝난다 (ios-toolbox #34 Codex 리뷰).
+    out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=True).stdout
     added, touched, cur, src, minus = {}, {}, None, None, None
+    renamed, whole = {}, set()
     for l in out.split("\n"):
         if l.startswith("rename from "):
             src = _git_path(l[len("rename from "):])
         elif l.startswith("rename to ") and src is not None:
             dst = _git_path(l[len("rename to "):])
+            renamed[dst] = src
             if gone is not None:
                 gone.append((src, dst))
             if whole_if and whole_if(src, dst):
-                added[dst] = set(range(1, _line_count(root, dst) + 1)); touched[dst] = set(added[dst])
+                if entered is not None:
+                    entered[dst] = src
+                    added.setdefault(dst, set()); touched.setdefault(dst, set())
+                else:
+                    added[dst] = set(range(1, _line_count(root, dst) + 1)); touched[dst] = set(added[dst])
+                    whole.add(dst)
             src = None
         if l.startswith("--- "):
             minus = _git_path(l[4:])
@@ -614,6 +663,10 @@ def diff_lines(root, base, exts=(".swift",), worktree=False, whole_if=None, gone
                 added[cur].update(range(s, s + c)); touched[cur].update(range(s, s + c))
             else:
                 touched[cur].update((s, s + 1))
+    old_ref = mb if worktree else subprocess.run(["git", "-C", root, "merge-base", base, "HEAD"],
+                                                 capture_output=True, text=True, check=True).stdout.strip()
+    for f in sorted(set(added) - whole):
+        _utf16_lines(root, old_ref, renamed.get(f, f), f, worktree, added, touched)
     if worktree:
         # -z: 특수 문자가 든 경로를 따옴표로 감싸지 않고 그대로 받는다
         new = subprocess.run(["git", "-C", root, "ls-files", "-z", "--others", "--exclude-standard", "--"] + pats,
@@ -652,13 +705,13 @@ def scope_filter(root, touched, base=None, rules=(), hits=None):
         if key not in old:
             texts = collections.Counter()
             if mb[0]:
-                r = subprocess.run(["git", "-C", root, "show", f"{mb[0]}:{h['file']}"], capture_output=True, text=True,
-                                   encoding="utf-8", errors="ignore")
+                r = subprocess.run(["git", "-C", root, "show", f"{mb[0]}:{h['file']}"], capture_output=True)
                 if r.returncode == 0:
-                    lines = r.stdout.split("\n")
-                    code = _cached_strip(os.path.join(root, h["file"]), r.stdout, lines) if h["file"].endswith(".swift") else lines
-                    notes = directive_lines(h["file"], r.stdout, lines)
-                    for n, msg, *_ in run_rule(by_id[h["rule"]], h["file"], r.stdout, lines, code, root):
+                    old_text = decode_source(r.stdout)
+                    lines = old_text.split("\n")
+                    code = _cached_strip(os.path.join(root, h["file"]), old_text, lines) if h["file"].endswith(".swift") else lines
+                    notes = directive_lines(h["file"], old_text, lines)
+                    for n, msg, *_ in run_rule(by_id[h["rule"]], h["file"], old_text, lines, code, root):
                         # base에서 억제 주석으로 꺼 둔 위반은 base에 없던 것으로 본다
                         if 0 < n <= len(lines) and not suppressed(notes, n, h["rule"]):
                             texts[(lines[n - 1].strip(), _msg_key(msg))] += 1
@@ -676,7 +729,7 @@ def scope_filter(root, touched, base=None, rules=(), hits=None):
     def funcs(f):
         if f not in spans:
             try:
-                text = open(os.path.join(root, f), encoding="utf-8", errors="ignore").read()
+                text = read_source(os.path.join(root, f))
             except OSError:
                 text = ""
             lines = text.split("\n")
@@ -704,7 +757,7 @@ def ignore_hits(root, changed, known):
     out = []
     for f, ls in changed.items():
         try:
-            lines = open(os.path.join(root, f), encoding="utf-8", errors="ignore").read().split("\n")
+            lines = read_source(os.path.join(root, f)).split("\n")
         except OSError:
             continue
         notes = directive_lines(f, "\n".join(lines), lines)
@@ -715,7 +768,7 @@ def ignore_hits(root, changed, known):
                 continue
             t = lines[n - 1]
             ids, reason = ignore_ids(notes[n - 1])
-            unknown = sorted(i for i in (ids or ()) if i != "ALL" and i not in known)
+            unknown = sorted(i for i in (ids or ()) if i not in known)
             if ids and not unknown and len(reason) >= 4:
                 out.append({"rule": "IGNORE-01", "level": "warning", "file": f, "line": n, "text": t,
                             "message": f"크래시 규칙 {', '.join(sorted(ids))}을 끄는 주석을 새로 넣었습니다. 이유: {reason}"})
@@ -814,7 +867,7 @@ def scan(root, rules, only_files=None):
         if only_files is not None and path not in only_files:
             continue
         try:
-            text = open(os.path.join(root, path), encoding="utf-8", errors="ignore").read()
+            text = read_source(os.path.join(root, path))
         except OSError:
             continue
         lines = text.split("\n")
@@ -849,6 +902,8 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--files", help="쉼표로 구분한 root 기준 상대 경로. 이 파일만 검사")
+    # 이름에 쉼표가 든 파일은 --files로 넘길 수 없어서 한 파일씩 받는 옵션을 둔다(훅이 씀, 2026-12-10 Codex 리뷰)
+    ap.add_argument("--file", action="append", default=[], help="root 기준 상대 경로 하나. 여러 번 줄 수 있음")
     ap.add_argument("--worktree", action="store_true", help="--diff와 함께. 커밋 안 한 변경과 새 파일까지 검사")
     ap.add_argument("--guard-baseline", help="--diff와 함께. 이 경로의 기준 목록이 base보다 늘었으면 실패")
     a = ap.parse_args()
@@ -864,11 +919,11 @@ def main():
     exts = tuple(sorted({e for r in rules for e in rule_exts(r)}))
     # 검사 밖(Tests/ 등)에서 어떤 규칙의 범위로 옮겨 온 파일은 전체를 검사한다
     entering = lambda src, dst: any(rule_covers(r, dst) and not rule_covers(r, src) for r in rules)
-    gone = []
-    added, touched = diff_lines(a.root, a.diff, exts, a.worktree, entering, gone) if a.diff else (None, None)
+    gone, entered = [], {}
+    added, touched = diff_lines(a.root, a.diff, exts, a.worktree, entering, gone, entered) if a.diff else (None, None)
     only = set(touched) if touched is not None else None
-    if a.files:
-        want = {os.path.normpath(f) for f in a.files.split(",") if f}
+    if a.files or a.file:
+        want = {os.path.normpath(f) for f in (a.files or "").split(",") + a.file if f}
         only = want if only is None else (only & want)
     hits = scan(a.root, rules, only)
     if a.write_baseline:
@@ -876,6 +931,16 @@ def main():
         print(f"기준 목록에 {len(hits)}건을 적었습니다: {a.write_baseline}")
         return
     keep = scope_filter(a.root, touched, a.diff, rules, hits) if touched is not None else None
+    if keep and entered:
+        # 이름 때문에 범위에 새로 든 규칙만 옮긴 파일 전체를 본다. 다른 규칙까지 넓히면 경로가 바뀐 기준 목록의
+        # 위반이 새로 나온다 (2026-12-10 Codex 리뷰).
+        by_id, hunk_keep = {r["id"]: r for r in rules}, keep
+
+        def keep(h):
+            src, r = entered.get(h["file"]), by_id.get(h["rule"])
+            if src is not None and r and rule_covers(r, h["file"]) and not rule_covers(r, src):
+                return True
+            return hunk_keep(h)
     if a.baseline:
         hits = subtract_baseline(hits, load_baseline(a.baseline), keep or (lambda h: True))
     if keep:
@@ -883,7 +948,8 @@ def main():
     hits += gone_hits(a.root, rules, gone)
     if added is not None:
         # 검사하는 모든 확장자를 본다. yml, sh, xcconfig의 억제 주석도 규칙을 끄기 때문이다.
-        hits += ignore_hits(a.root, added, known)
+        # 범위에 새로 든 이동 파일의 억제 주석은 이제부터 규칙을 끄므로 파일 전체를 새 주석으로 본다
+        hits += ignore_hits(a.root, {**added, **{f: set(range(1, _line_count(a.root, f) + 1)) for f in entered}}, known)
     if a.guard_baseline and a.diff:
         hits += baseline_growth(a.root, a.diff, a.guard_baseline)
     if a.json:

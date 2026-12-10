@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # 묶음 A: 모델 필드 동시 접근(field), 공유 상태 동시 접근(shared), Safe 컬렉션 잠금 누락(new:unsafe-collection).
 import re
+from sdk_paths import read_source  # BOM을 보고 소스를 읽는다
 
 # ---------------------------------------------------------------------------
 # 공통 도우미
@@ -1210,7 +1211,7 @@ def _repo_texts(root):
             for f in sorted(files):
                 if f.endswith(".swift"):
                     try:
-                        out.append(open(os.path.join(d, f), encoding="utf-8", errors="ignore").read())
+                        out.append(read_source(os.path.join(d, f)))
                     except OSError:
                         pass
         _REPO_TEXTS[root] = out

@@ -254,9 +254,24 @@ def _calls_to(code, caller, callee, decls, a=None):
     return out
 
 
+def _unlock_covers(code, lock, k, j):
+    """k줄의 unlock이 j줄 호출까지 이어지는지. unlock 뒤에서 그 블록이 닫히면(`if let error { unlock(); return }`)
+    다른 분기의 unlock이라 j줄은 잠금을 쥔 채 부른다 (2026-12-10 Codex 리뷰, lock.md VIEW-08 나쁜 예)."""
+    m = re.search(r"\b" + re.escape(lock) + r"\.unlock\(\)", code[k])
+    if not m:
+        return False
+    depth = 0
+    for t in [code[k][m.end():]] + code[k + 1:j]:
+        for ch in t:
+            depth += (ch == "{") - (ch == "}")
+            if depth < 0:
+                return False
+    return True
+
+
 def _try_lock_then_recurse(path, text, lines, code):
     # guard lock.try() else { return }로 잠금을 잡은 함수 A가, 잠금을 쥔 채 A 자신이나 A가 부르는 같은 파일의 함수(응답 처리 함수)를
-    # 거쳐 A를 다시 부르면, 두 번째 try가 실패해 그냥 돌아가고 잠금은 영영 풀리지 않는다. 바로 앞 3줄에서 unlock하면 통과.
+    # 거쳐 A를 다시 부르면, 두 번째 try가 실패해 그냥 돌아가고 잠금은 영영 풀리지 않는다. 바로 앞 3줄에서 같은 블록으로 unlock하면 통과.
     # 함수는 소유 타입과 시그니처로 구분한다. 이름만으로 이으면 다른 타입의 같은 이름 메서드를 따라가 오탐을 낸다.
     decls = _decls(code)
     for x, A in enumerate(decls):
@@ -281,7 +296,7 @@ def _try_lock_then_recurse(path, text, lines, code):
         for f in sorted(reach):
             F = decls[f]
             for j in _calls_to(code, F, A, decls, lock_line + 1 if f == x else None):
-                if any(re.search(r"\b" + re.escape(lock) + r"\.unlock\(\)", code[k]) for k in range(max(0, j - 3), j)):
+                if any(_unlock_covers(code, lock, k, j) for k in range(max(0, j - 3), j)):
                     continue
                 yield j + 1, f"{lock}.try()로 잡은 잠금을 쥔 채 {A['name']}()를 다시 부름. 두 번째 try가 실패해 잠금이 풀리지 않음"
 

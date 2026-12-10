@@ -80,6 +80,28 @@ def _raw_is_uint(code, spans, q, seen=()):
     return False
 
 
+def _raw_lines(code, spans, q, seen=()):
+    """타입 q의 rawValue 타입을 정하는 줄(1부터). 타입 머리, rawValue와 RawValue 선언(다음 줄로 이어 쓴 것 포함), 같은 파일
+    부모 클래스의 같은 줄. 이 줄만 바뀌어도 PR 검사가 NUM-01을 보게 한다 (2026-12-10 Codex 리뷰)."""
+    out = set()
+    for s0, e0, n in spans:
+        if n != q:
+            continue
+        for j in range(s0, min(len(code), s0 + 10)):
+            out.add(j + 1)
+            if "{" in code[j]:
+                break
+        for j in range(s0, e0 + 1):
+            if _owner(spans, j) == q and re.search(r"\b(?:let|var)\s+rawValue\b|\btypealias\s+RawValue\b|\binit\(rawValue:", code[j]):
+                out.add(j + 1)
+                if re.search(r"[:=]\s*$", code[j]):
+                    out.add(j + 2)
+        m = re.search(r"\bclass\s+[\w.]+\s*(?:<[^>{]*>)?\s*:\s*([\w.]+)", _head(code, s0))
+        if m and m.group(1) not in seen and m.group(1) != q:
+            out |= _raw_lines(code, spans, m.group(1), seen + (q,))
+    return out
+
+
 def _uint_raw_hash(path, text, lines, code):
     # rawValue가 UInt인 타입에서만 Int(rawValue)가 종료된다. Int rawValue면 그대로 안전하다.
     # 파일 전체가 아니라 hash를 가진 타입(같은 파일의 extension 포함)의 rawValue 타입으로 판단한다 (ai-agent-ios #1077 Codex 리뷰).
@@ -93,7 +115,7 @@ def _uint_raw_hash(path, text, lines, code):
         if q is None:
             continue
         if _raw_is_uint(code, spans, q):
-            yield i + 1, "UInt rawValue를 Int(rawValue)로 바꿈. UInt.max에서 종료"
+            yield i + 1, "UInt rawValue를 Int(rawValue)로 바꿈. UInt.max에서 종료", _raw_lines(code, spans, q)
 
 
 def _receiver(line, at):
