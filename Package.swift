@@ -49,12 +49,12 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "SendbirdMarkdownUI",
-            url: "https://github.com/sendbird/sendbird-ios-distribution/releases/download/1.0.4/SendbirdMarkdownUI.xcframework.zip",
+            url: "https://github.com/sendbird/sendbird-ios-distribution/releases/download/1.0.5/SendbirdMarkdownUI.xcframework.zip",
             checksum: "8cbb3d5c8f8015d20dcd4fff8535e6a76453d7f188d37b036fc144a916612a6b"
         ),
         .binaryTarget(
             name: "SendbirdNetworkImage",
-            url: "https://github.com/sendbird/sendbird-ios-distribution/releases/download/1.0.4/SendbirdNetworkImage.xcframework.zip",
+            url: "https://github.com/sendbird/sendbird-ios-distribution/releases/download/1.0.5/SendbirdNetworkImage.xcframework.zip",
             checksum: "d6571639fd4783b03d21bbf58843cd71e483edf2bf5c16e0e672814d6cb53b32"
         ),
         .binaryTarget(
