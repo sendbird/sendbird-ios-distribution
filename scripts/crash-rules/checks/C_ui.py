@@ -421,23 +421,44 @@ def _check_constraint_before_add(path, text, lines, code):
         end = _block_end(code, i)
         if end is None:
             continue
-        pending, added = {}, set()
+        # local: 함수 안에서 만든 이름마다 선언을 쌓는다. 한 칸은 (사는 블록 깊이, 이 선언 직전 바깥 이름의 added 여부와
+        # pending 줄)이다. 블록이 끝나면 그 블록의 선언을 꺼내고 바깥 이름의 상태를 되돌린다. 안쪽 블록의 `let view`가 끝난
+        # 뒤의 `view`는 바깥 `let view`이거나, 바깥 선언이 없으면 뷰 컨트롤러의 self.view다 (ios-toolbox #34 Kai 리뷰).
+        pending, added, local, depth = {}, set(), {}, 0
         for j in range(i + 1, end + 1):
             for m in re.finditer(r"\b(?:let|var)\s+(\w+)\b", code[j]):
-                added.discard(m.group(1)); pending.pop(m.group(1), None)
+                d = depth + code[j][:m.start()].count("{") - code[j][:m.start()].count("}")
+                # `if let view = x {`의 이름은 그 줄이 여는 블록 안에서만 산다. `guard let`은 지금 블록에 남는다.
+                if re.match(r"\s*(?:\}\s*else\s+)?(?:if|while|for)\b", code[j]) and "{" in code[j][m.end():]:
+                    d += 1
+                v = m.group(1)
+                local.setdefault(v, []).append((d, v in added, pending.get(v)))
+                added.discard(v); pending.pop(v, None)
             for m in re.finditer(r"\b(\w+)\.(sbu_constraint\w*|(top|bottom|leading|trailing|left|right|centerX|centerY|width|height)Anchor\.constraint)\s*\(([^)]*)", code[j]):
                 v, args = m.group(1), m.group(4)
                 if not args.strip() and j + 1 < len(code):
                     args = code[j + 1]
                 if re.search(r"equalToConstant|^\s*(width|height)\s*:", args):
                     continue
-                if v not in added and v not in ("self", "view", "contentView"):
+                # view, contentView는 함수 안에서 새로 만든 지역 이름일 때만 본다(uithread.md UI-05 나쁜 예)
+                if v not in added and v != "self" and (v not in ("view", "contentView") or v in local):
                     pending.setdefault(v, j)
             for m in re.finditer(r"\baddSubview\s*\(\s*(\w+)\s*\)|\baddArrangedSubview\s*\(\s*(\w+)\s*\)|\binsertSubview\s*\(\s*(\w+)", code[j]):
                 v = m.group(1) or m.group(2) or m.group(3)
                 if v in pending:
                     yield pending.pop(v) + 1, f"`{v}`를 addSubview하기 전에 constraint를 검"
                 added.add(v)
+            depth += code[j].count("{") - code[j].count("}")
+            for v in list(local):
+                while local[v] and local[v][-1][0] > depth:
+                    _, was_added, was_pending = local[v].pop()
+                    added.discard(v); pending.pop(v, None)
+                    if was_added:
+                        added.add(v)
+                    if was_pending is not None:
+                        pending[v] = was_pending
+                if not local[v]:
+                    del local[v]
 
 
 # UI-06: OperationQueue 작업 블록 안에서 delegate나 UI를 메인으로 넘기지 않고 부름

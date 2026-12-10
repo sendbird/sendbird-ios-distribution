@@ -10,6 +10,10 @@ name: Crash Rules
 on:
   pull_request:
 
+# GITHUB_TOKEN은 checkout과 fetch에만 쓴다. 이 줄이 없으면 repo 기본 권한(쓰기일 수 있음)을 받는다.
+permissions:
+  contents: read
+
 jobs:
   crash-rules:
     # 사내 정책: GitHub-hosted runner 대신 common runner(ARC)를 쓴다. 사내 hosted-runner-check가 주석을 뺀 줄에서 GitHub-hosted
@@ -23,11 +27,17 @@ jobs:
       - name: Ensure python3
         run: command -v python3 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends python3)
       - name: Verify the copy matches ios-toolbox
-        run: python3 -I scripts/crash-rules/verify.py --root .
+        # --base: 기준 브랜치에서 levels.json으로 올려 둔 수준을 이 PR이 내리지 못하게 한다
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 -I scripts/crash-rules/verify.py --root . --base "origin/$BASE_REF"
       - name: Run crash rules on changed lines
+        # 브랜치 이름은 env로 넘기고 따옴표로 감싼다. 식을 그대로 쓰면 이름의 괄호 같은 글자가 셸 문법으로 읽힌다.
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           python3 -I scripts/crash-rules/scan.py \
             --root . \
-            --diff origin/${{ github.base_ref }} \
+            --diff "origin/$BASE_REF" \
             --baseline scripts/crash-rules/baseline.json \
             --guard-baseline scripts/crash-rules/baseline.json

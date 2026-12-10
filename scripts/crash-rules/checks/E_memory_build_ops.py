@@ -6,6 +6,7 @@ abi 중 구성 파일(Package.swift, podspec, xcconfig, workflow) 검사는 scan
 """
 import os
 import re
+from sdk_paths import read_source  # BOM을 보고 소스를 읽는다
 
 # 데모, 샘플, 테스트 도우미는 배포 코드가 아니다.
 SKIP = (r"(^|/)(Tests?|UnitTests|IntegrationTests|.*Tests|Pods|Carthage|\.build|DerivedData|Sample[^/]*|Example[^/]*"
@@ -475,7 +476,7 @@ def _abi_workflow_gone(root, path, remaining):
     """ABI workflow를 지우거나 옮긴 PR. PR에서 도는 ABI workflow가 하나도 안 남으면 알린다."""
     for p in remaining:
         try:
-            lines = open(os.path.join(root, p), encoding="utf-8", errors="ignore").read().split("\n")
+            lines = read_source(os.path.join(root, p)).split("\n")
         except OSError:
             continue
         if _abi_runs_on_pr(lines):

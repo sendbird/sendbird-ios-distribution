@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # 묶음 B: 콜백 두 번 호출(twice), 교착과 메인 멈춤(lock), 해제 중인 객체 사용(teardown).
 import ast, os, re
+from sdk_paths import read_source  # BOM을 보고 소스를 읽는다
 
 # 제외 경로는 scan.py 기본값(테스트, repo 맨 위 샘플과 도구 폴더, 생성 코드)을 그대로 쓴다.
 
@@ -548,7 +549,7 @@ def _repo_swift(root):
                 rel = os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
                 if f.endswith(".swift") and not (skip and skip.search(rel)):
                     try:
-                        out.append(open(os.path.join(d, f), encoding="utf-8", errors="ignore").read())
+                        out.append(read_source(os.path.join(d, f)))
                     except OSError:
                         pass
         _REPO_FILES[root] = out
@@ -1048,6 +1049,13 @@ def _check_recursive_completion(path, text, lines, code):
             continue
         sig = " ".join(code[s:b + 1])
         params = re.findall(r"(\w+)\s*:\s*(?:@escaping\s*)?(?:\(\s*\(|@Sendable|\()", sig)
+        # `completion: Handler?`처럼 이름 붙인 클로저 타입도 본다(twice.md TWICE-05 나쁜 예). 다만 호출마다 CompletionGuard나
+        # 타이머를 새로 만들 때만 본다(확인 절차 2). 여러 번 부르는 페이지 핸들러와 진행률 핸들러가 걸리지 않게 한다.
+        if any(re.search(r"CompletionGuard\(|[Tt]imer\b|asyncAfter", x) for x in code[b:e + 1]):
+            # 매개변수 이름과 타입을 함께 잡아, 둘 중 하나에 Progress가 들면 진행률 핸들러로 보고 뺀다(`handler: ProgressHandler?`,
+            # ios-toolbox #34 Kai 리뷰)
+            params += [p for p, t in re.findall(r"(\w+)\s*:\s*(?:@escaping\s+)?((?:\w+\.)*\w*(?:Handler|Callback|Completion|Block|Closure))\b", sig)
+                       if not re.search(r"[Pp]rogress", p + " " + t)]
         cbs = [p for p in params if re.fullmatch(CB, p)]
         if not cbs:
             continue
