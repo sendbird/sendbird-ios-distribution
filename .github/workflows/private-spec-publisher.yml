@@ -186,7 +186,9 @@ jobs:
             --approve \
             --body "Approved by private spec publisher automation."
 
-      - name: Enable auto-merge
+      # Auto-merge is disabled in this repository, so `gh pr merge --auto` fails while checks are
+      # still pending. Wait for the checks, then merge directly.
+      - name: Merge private spec PR
         if: ${{ !inputs.dry_run && steps.pull_request.outputs.pr_url != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -194,7 +196,18 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Checks can take a moment to register after the push.
+          checks=0
+          for _ in $(seq 1 30); do
+            checks="$(gh pr view "$PR_URL" --json statusCheckRollup --jq '.statusCheckRollup | length')"
+            [[ "$checks" != 0 ]] && break
+            sleep 10
+          done
+
+          if [[ "$checks" != 0 ]]; then
+            gh pr checks "$PR_URL" --watch --interval 15
+          fi
+
           gh pr merge "$PR_URL" \
-            --auto \
             --squash \
             --delete-branch
