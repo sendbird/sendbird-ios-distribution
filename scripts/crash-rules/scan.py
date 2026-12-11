@@ -817,10 +817,12 @@ def subtract_baseline(hits, base, prefer=lambda h: True):
 
 
 def _past_paths(root, path):
-    """path가 이름을 바꾸기 전에 쓰던 경로들. CI는 fetch-depth: 0으로 받으므로 기록 전체에서 찾는다."""
-    r = subprocess.run(["git", "-C", root, "log", "--follow", "--name-only", "--format=", "--", path],
-                       capture_output=True, text=True)
-    return {p for p in r.stdout.splitlines() if p and p != path}
+    """path가 이름을 바꾸기 전에 쓰던 경로들. CI는 fetch-depth: 0으로 받으므로 기록 전체에서 찾는다.
+    -z로 받는다. 줄 단위로 받으면 git이 비ASCII나 특수 문자가 든 경로를 따옴표와 8진수 escape로 감싸, 그 글자로 계산한
+    지문이 옛 지문과 맞지 않는다 (auth-ios #247 Codex 리뷰)."""
+    r = subprocess.run(["git", "-C", root, "log", "-z", "--follow", "--name-only", "--format=", "--", path],
+                       capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
+    return {p.strip("\n") for p in r.stdout.split("\0") if p.strip("\n") and p.strip("\n") != path}
 
 
 def renamed_fingerprints(root, rules, old_entries, new_entries, moves=None):
