@@ -816,16 +816,75 @@ def subtract_baseline(hits, base, prefer=lambda h: True):
     return sorted(out, key=lambda h: (h["file"], h["line"], h["rule"]))
 
 
-def baseline_growth(root, base, path):
-    """base 브랜치의 기준 목록보다 지문이나 횟수가 늘었는지. 새 위반을 기준 목록에 넣어 CI를 통과시키는 것을 막는다."""
+def _past_paths(root, path):
+    """path가 이름을 바꾸기 전에 쓰던 경로들. CI는 fetch-depth: 0으로 받으므로 기록 전체에서 찾는다."""
+    r = subprocess.run(["git", "-C", root, "log", "--follow", "--name-only", "--format=", "--", path],
+                       capture_output=True, text=True)
+    return {p for p in r.stdout.splitlines() if p and p != path}
+
+
+def renamed_fingerprints(root, rules, old_entries, new_entries, moves=None):
+    """base에서 빠진 항목과 새로 든 항목 가운데, 같은 코드인데 파일 이름만 바뀌어 지문이 달라진 짝. 새 지문별로 교체로 확인된 횟수를 준다.
+    파일 이름을 바꾼 PR이 기준 목록의 경로만 고치고 지문을 그대로 두면, 나중에 지문을 다시 계산하는 PR이 새 위반으로 막힌다
+    (ai-agent-ios #1097, #1117). 새 지문의 위반을 옛 경로로 계산했을 때 빠진 지문과 같고, 규칙과 횟수가 같고,
+    moves는 diff가 찾은 {옮긴 경로: 원래 경로}다. --worktree로 커밋 전 이름 바뀜을 볼 때는 새 경로가 git 기록에 없어서
+    git log --follow만으로는 예전 경로를 못 찾는다 (ios-toolbox #37 Kai 리뷰).
+    지금 코드에서 새 지문이 그 횟수만큼 나오고 빠진 지문은 더 나오지 않을 때만 교체로 본다. 옛 위반을 고치고 다른 위반을 넣은 경우는 줄 내용이 달라 맞지 않는다."""
+    old_fps = {e["fp"] for e in old_entries if isinstance(e, dict)}
+    new_fps = {e["fp"] for e in new_entries if isinstance(e, dict)}
+    removed = [e for e in old_entries if isinstance(e, dict) and e["fp"] not in new_fps]
+    added = [e for e in new_entries if isinstance(e, dict) and e["fp"] not in old_fps]
+    if not removed or not added:
+        return collections.Counter()
+    used, out, cache = set(), collections.Counter(), {}
+
+    def hits_in(f):
+        if f not in cache:
+            cache[f] = scan(root, rules, {f})
+        return cache[f]
+
+    for a in added:
+        f = a["file"]
+        hs = [h for h in hits_in(f) if h["fp"] == a["fp"]]
+        count = int(a.get("count", 1))
+        if len(hs) != count:
+            continue
+        past = _past_paths(root, f)
+        src = (moves or {}).get(f)
+        if src:
+            past |= {src} | _past_paths(root, src)
+        for i, e in enumerate(removed):
+            if i in used or e["rule"] != a["rule"] or int(e.get("count", 1)) != count:
+                continue
+            if e["file"] != f and e["file"] not in past:
+                continue
+            # 빠진 지문이 아직 코드에 있으면 교체가 아니다. 예전 이름을 새 파일이 다시 쓰고 있으면 그 파일의 위반을 빼고
+            # 새 위반을 넣는 바꿔치기가 된다 (ios-toolbox #37 Codex 리뷰).
+            if any(h["fp"] == e["fp"] for g in {e["file"], *past} for h in hits_in(g)):
+                continue
+            if any(all(fingerprint({**h, "file": p}) == e["fp"] for h in hs) for p in past):
+                used.add(i)
+                # 같은 지문 항목이 여럿이어도 지금 코드에 있는 횟수까지만 교체로 본다 (ios-toolbox #37 Kai 리뷰)
+                out[a["fp"]] = min(len(hs), out[a["fp"]] + count)
+                break
+    return out
+
+
+def baseline_growth(root, base, path, rules, moves=None):
+    """base 브랜치의 기준 목록보다 지문이나 횟수가 늘었는지. 새 위반을 기준 목록에 넣어 CI를 통과시키는 것을 막는다.
+    파일 이름만 바뀌어 다시 계산한 지문은 늘어난 것으로 세지 않는다(renamed_fingerprints)."""
     r = subprocess.run(["git", "-C", root, "show", f"{base}:{path}"], capture_output=True, text=True)
     if r.returncode != 0:
         return []          # base에 기준 목록이 없으면 처음 넣는 PR이다
+    old_entries = json.loads(r.stdout)
     tmp = collections.Counter()
-    for e in json.loads(r.stdout):
+    for e in old_entries:
         tmp[e if isinstance(e, str) else e["fp"]] += 1 if isinstance(e, str) else int(e.get("count", 1))
     new = load_baseline(os.path.join(root, path))
     added = sum(max(0, v - tmp.get(fp, 0)) for fp, v in new.items())
+    if added:
+        moved = renamed_fingerprints(root, rules, old_entries, json.load(open(os.path.join(root, path))), moves)
+        added = sum(max(0, v - tmp.get(fp, 0) - moved[fp]) for fp, v in new.items())
     if not added:
         return []
     return [{"rule": "BASELINE-00", "level": "error", "file": path, "line": 1, "text": "",
@@ -951,7 +1010,7 @@ def main():
         # 범위에 새로 든 이동 파일의 억제 주석은 이제부터 규칙을 끄므로 파일 전체를 새 주석으로 본다
         hits += ignore_hits(a.root, {**added, **{f: set(range(1, _line_count(a.root, f) + 1)) for f in entered}}, known)
     if a.guard_baseline and a.diff:
-        hits += baseline_growth(a.root, a.diff, a.guard_baseline)
+        hits += baseline_growth(a.root, a.diff, a.guard_baseline, rules, {dst: src for src, dst in gone if dst})
     if a.json:
         print(json.dumps(hits, ensure_ascii=False, indent=1))
     else:
